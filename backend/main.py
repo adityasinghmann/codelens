@@ -12,6 +12,8 @@ import httpx
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from typing import Literal
+
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
@@ -36,6 +38,16 @@ global_indexer: Indexer | None = None
 _active_indexing: set[str] = set()
 _active_lock = threading.Lock()
 
+def _model_listed(payload, model: str) -> bool:
+    """Whether Ollama's /api/tags lists `model` (with or without a :tag)."""
+    try:
+        names = {m.get("name", "") for m in payload.get("models", [])}
+    except AttributeError:
+        return False
+    base = model.split(":")[0]
+    return any(n == model or n.split(":")[0] == base for n in names)
+
+
 async def probe_ollama(timeout: float = 1.5) -> tuple[bool, str | None]:
     """
     Check that Ollama answers, without blocking the event loop.
@@ -46,13 +58,42 @@ async def probe_ollama(timeout: float = 1.5) -> tuple[bool, str | None]:
     so with Ollama down every /health request stalled every other request the
     server was handling.
     """
+    ok, err, _ = await probe_ollama_models(timeout)
+    return ok, err
+
+
+async def probe_ollama_models(timeout: float = 1.5) -> tuple[bool, str | None, bool]:
+    """(reachable, error, embedding model pulled)."""
     url = f"{Settings.OLLAMA_HOST}/api/tags"
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            await client.get(url)
-        return True, None
+            resp = await client.get(url)
+        try:
+            pulled = _model_listed(resp.json(), Settings.EMBED_MODEL)
+        except Exception:
+            pulled = False
+        return True, None, pulled
     except Exception as e:
-        return False, str(e)
+        return False, str(e) or type(e).__name__, False
+
+
+def probe_ollama_sync(timeout: float = 1.5) -> tuple[bool, str | None]:
+    """
+    Blocking probe for the index worker thread, which has no event loop of
+    its own yet. Returns (embedding can be attempted, reason if not).
+    """
+    try:
+        resp = httpx.get(f"{Settings.OLLAMA_HOST}/api/tags", timeout=timeout)
+    except Exception as e:
+        return False, f"Ollama is not reachable at {Settings.OLLAMA_HOST} ({e or type(e).__name__})"
+    try:
+        pulled = _model_listed(resp.json(), Settings.EMBED_MODEL)
+    except Exception:
+        pulled = False
+    if not pulled:
+        return False, (f"the embedding model {Settings.EMBED_MODEL!r} is not pulled "
+                       f"(run `ollama pull {Settings.EMBED_MODEL}`)")
+    return True, None
 
 
 def validate_repo_path(raw: str) -> str:
@@ -163,6 +204,11 @@ class QueryRequest(BaseModel):
     query: str
     top_k: int = Field(8, ge=1, le=20)
     explain: bool = False
+    # "hybrid" (default) fuses semantic and keyword search; "semantic" and
+    # "keyword" run one half. Without embeddings every mode runs as keyword.
+    mode: Literal["hybrid", "semantic", "keyword"] = "hybrid"
+    # Search-as-you-type: treat the final word as a prefix.
+    live: bool = False
     # Which repository to search. Results are always scoped to exactly one
     # repository; when omitted the most recently indexed one is used.
     repo_path: str | None = None
@@ -175,16 +221,25 @@ class QueryRequest(BaseModel):
 
 class QueryResult(BaseModel):
     """One search hit."""
+    chunk_id: str = ""
     symbol_name: str
     qualified_name: str = ""
     symbol_type: str = ""
+    parent_symbol: str | None = None
     file_path: str
     start_line: int
     end_line: int
     language: str
     chunk_text: str
-    # Cosine similarity in [0, 1]. A similarity, not a probability.
-    score: float
+    # Cosine similarity in [0, 1], or null when this chunk or the query has
+    # no vector (keyword-only). A similarity, not a probability.
+    score: float | None = None
+    # The fused reciprocal-rank score that ordered the results; only
+    # meaningful relative to other results of the same query.
+    rank_score: float | None = None
+    # Which search found it: semantic, keyword, both, or filter (a
+    # filter-only query).
+    match: Literal["semantic", "keyword", "both", "filter"] = "semantic"
 
 
 class QueryResponse(BaseModel):
@@ -193,6 +248,12 @@ class QueryResponse(BaseModel):
     explain_text: str | None = None
     query_ms: int
     total_indexed: int
+    # What actually ran: hybrid, semantic, keyword, filter or none.
+    mode: str = "hybrid"
+    # Why the response is degraded, e.g. Ollama down. Empty when it is not.
+    warnings: list[str] = []
+    # Query tokens, for highlighting matches in the UI.
+    terms: list[str] = []
 
 
 class StatusResponse(BaseModel):
@@ -211,6 +272,13 @@ class HealthResponse(BaseModel):
     ollama: bool
     index: bool
     ollama_error: str | None = None
+    # "hybrid" when Ollama answers and the embedding model is pulled,
+    # otherwise "keyword_only". Search works in both.
+    mode: Literal["hybrid", "keyword_only"] = "keyword_only"
+    embed_model: str = ""
+    embed_model_pulled: bool = False
+    # How vector similarity is computed: "numpy" or "sqlite-vec".
+    vector_backend: str = "numpy"
 
 def indexer_worker(repo_path: str, repo_id: str, force: bool,
                    q: asyncio.Queue, main_loop: asyncio.AbstractEventLoop):
@@ -233,6 +301,15 @@ def indexer_worker(repo_path: str, repo_id: str, force: bool,
                 status="rebuilding",
             )
             logger.info("Force reindex: cleared existing index for %s", repo_path)
+
+        embeddable, reason = probe_ollama_sync()
+        indexer.embedding_enabled = embeddable
+        if not embeddable:
+            # Not an error: the index is built for keyword search now and the
+            # vectors are filled in by the first pass that can reach Ollama.
+            send({"type": "notice", "message":
+                  f"Indexing for keyword search only: {reason}. Semantic search "
+                  f"turns on after the next index with Ollama available."})
 
         files = list(indexer.walk_repo())
         total_files = len(files)
@@ -290,6 +367,11 @@ def indexer_worker(repo_path: str, repo_id: str, force: bool,
             "skipped": skipped,
             "failed": failed,
             "duration_ms": duration,
+            # How much of the repository semantic search can see.
+            "embedded_chunks": db.count_embedded(indexer.repo_id),
+            "indexed_chunks": db.count(indexer.repo_id),
+            "mode": "hybrid" if db.has_embeddings(indexer.repo_id) else "keyword_only",
+            "skipped_files": indexer.last_skipped,
         })
 
         global global_indexer
@@ -388,6 +470,8 @@ async def api_query(req: QueryRequest):
             language=req.language,
             path_prefix=req.path_prefix,
             symbol_type=req.symbol_type,
+            mode=req.mode,
+            live=req.live,
         )
     except EmbeddingModelMismatch as e:
         # 409: the index is in a state incompatible with the request, and the
@@ -408,6 +492,9 @@ async def api_query(req: QueryRequest):
         "explain_text": data.get("explain_text"),
         "query_ms": query_ts,
         "total_indexed": total_indexed,
+        "mode": data.get("mode", "hybrid"),
+        "warnings": data.get("warnings", []),
+        "terms": data.get("terms", []),
     }
 
 
@@ -434,7 +521,7 @@ async def api_status():
 
 @app.get("/health", response_model=HealthResponse)
 async def api_health():
-    ollama_ok, ollama_err = await probe_ollama(timeout=1.5)
+    ollama_ok, ollama_err, pulled = await probe_ollama_models(timeout=1.5)
 
     db_ok = False
     db_dir = os.path.dirname(Settings.INDEX_PATH)
@@ -444,7 +531,11 @@ async def api_health():
     return {
         "ollama": ollama_ok,
         "index": db_ok,
-        "ollama_error": ollama_err
+        "ollama_error": ollama_err,
+        "mode": "hybrid" if (ollama_ok and pulled) else "keyword_only",
+        "embed_model": Settings.EMBED_MODEL,
+        "embed_model_pulled": pulled,
+        "vector_backend": getattr(get_db(), "vector_backend", "numpy"),
     }
 
 if __name__ == "__main__":

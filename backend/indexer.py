@@ -116,6 +116,10 @@ class Indexer:
         self._clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, AsyncClient]" = \
             weakref.WeakKeyDictionary()
         self._clients_lock = threading.Lock()
+        #: When False no embedding is attempted at all: chunks are stored for
+        #: keyword search only. Set from an Ollama probe at the start of a run,
+        #: so an offline machine does not wait out one timeout per chunk.
+        self.embedding_enabled = True
 
     @property
     def ollama_client(self) -> AsyncClient:
@@ -229,16 +233,23 @@ class Indexer:
 
         This is a real diff, not a delete-and-re-embed. For each chunk_id:
 
-          in both, content_hash equal  -> keep the embedding, update lines only
-          in both, content_hash differs-> re-embed, update in place
-          new chunk_id                 -> embed and insert
-          stored but no longer present -> delete
+          in both, hash equal, has vector  -> keep everything, update lines only
+          in both, hash equal, no vector   -> embed it now (backfill), if we can
+          in both, content_hash differs    -> re-embed, update in place
+          new chunk_id                     -> embed and insert
+          stored but no longer present     -> delete
 
-        Embedding is the expensive step (a network round-trip per chunk), so
-        the whole point is that an unchanged chunk is never re-embedded, even
-        when the edit moved it.
+        A chunk whose embedding fails - or is not attempted because Ollama is
+        unavailable - is still STORED, without a vector, so keyword search
+        finds it immediately. It is never stored with a zero vector. Because it
+        has no vector, the next pass with embedding available picks it up via
+        the backfill row above.
 
-        Returns counts of {stored, skipped, deleted, failed}.
+        Returns counts of {stored, skipped, deleted, failed}:
+          stored   chunks written or given a vector this pass
+          skipped  chunks untouched because nothing about them changed
+          deleted  chunks removed because their symbol disappeared
+          failed   chunks left without a vector after this pass
         """
         file_id = self.db.upsert_file(
             self.repo_id, parsed.rel_path, parsed.content_hash, parsed.language
@@ -247,26 +258,28 @@ class Indexer:
         stored_chunks = self.db.get_chunks_for_file(file_id)
         current = {c["chunk_id"]: c for c in parsed.chunks}
 
-        to_embed: List[Dict[str, Any]] = []
+        changed: List[Dict[str, Any]] = []     # new or edited: row must be written
+        backfill: List[Dict[str, Any]] = []    # unchanged text, missing its vector
         line_updates: List[Dict[str, Any]] = []
         skipped = 0
 
         for chunk_id, chunk in current.items():
             existing = stored_chunks.get(chunk_id)
-            if existing is None:
-                to_embed.append(chunk)
-            elif existing["content_hash"] != chunk["content_hash"]:
-                to_embed.append(chunk)
-            else:
-                # Unchanged: keep the vector, but the symbol may have moved.
+            if existing is None or existing["content_hash"] != chunk["content_hash"]:
+                changed.append(chunk)
+                continue
+            if (existing["start_line"] != chunk.get("start_line")
+                    or existing["end_line"] != chunk.get("end_line")):
+                # Unchanged text, but the symbol moved: lines only.
+                line_updates.append({
+                    "chunk_id": chunk_id,
+                    "start_line": chunk.get("start_line", 0),
+                    "end_line": chunk.get("end_line", 0),
+                })
+            if existing.get("has_embedding", True):
                 skipped += 1
-                if (existing["start_line"] != chunk.get("start_line")
-                        or existing["end_line"] != chunk.get("end_line")):
-                    line_updates.append({
-                        "chunk_id": chunk_id,
-                        "start_line": chunk.get("start_line", 0),
-                        "end_line": chunk.get("end_line", 0),
-                    })
+            else:
+                backfill.append(chunk)
 
         removed = [cid for cid in stored_chunks if cid not in current]
 
@@ -275,32 +288,37 @@ class Indexer:
         if line_updates:
             self.db.update_chunk_lines(line_updates)
 
-        stored = failed = 0
-        if to_embed:
-            keep_chunks: List[Dict[str, Any]] = []
-            keep_vectors: List[List[float]] = []
-
+        vectors: List[Optional[List[float]]] = []
+        to_embed = changed + backfill
+        if to_embed and self.embedding_enabled:
             vectors = await self._embed_many([c["chunk_text"] for c in to_embed])
+        else:
+            vectors = [None] * len(to_embed)
 
-            for chunk, vector in zip(to_embed, vectors):
-                if vector is None:
-                    # Dropped, never written. It will be retried on the next
-                    # index because no row exists to make it look current.
-                    failed += 1
-                    continue
+        for vector in vectors:
+            if vector is not None:
                 self._check_dimension(vector)
-                keep_chunks.append(chunk)
-                keep_vectors.append(vector)
 
-            if keep_chunks:
-                self.db.upsert_chunks(self.repo_id, file_id, keep_chunks, keep_vectors)
-            stored = len(keep_chunks)
+        changed_vectors = vectors[:len(changed)]
+        backfill_vectors = vectors[len(changed):]
 
-            if failed:
-                logger.warning(
-                    "%d chunk(s) in %s could not be embedded and were not stored",
-                    failed, parsed.rel_path,
-                )
+        if changed:
+            # Written whether or not embedding succeeded: the text is what
+            # keyword search needs, and a missing vector is retried later.
+            self.db.upsert_chunks(self.repo_id, file_id, changed, changed_vectors)
+        filled = [(c["chunk_id"], v) for c, v in zip(backfill, backfill_vectors) if v is not None]
+        if filled:
+            self.db.set_embeddings(filled)
+
+        failed = sum(1 for v in vectors if v is None)
+        stored = len(changed) + len(filled)
+
+        if failed and self.embedding_enabled:
+            logger.warning(
+                "%d chunk(s) in %s could not be embedded; stored for keyword search "
+                "and will be embedded on the next pass",
+                failed, parsed.rel_path,
+            )
 
         return {"stored": stored, "skipped": skipped, "deleted": len(removed), "failed": failed}
 

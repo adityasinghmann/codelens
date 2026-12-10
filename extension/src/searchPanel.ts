@@ -180,6 +180,9 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
                     watching: true
                 });
                 return true;
+            case 'notice':
+                this._view?.webview.postMessage({ type: 'notice', message: message.message });
+                return false;
             case 'error':
                 this.postError(message.file && message.file !== 'system'
                     ? `${message.file}: ${message.message}`

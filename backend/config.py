@@ -45,3 +45,7 @@ class Settings:
     # a file as generated and it is skipped. See backend/file_filter.py.
     MINIFIED_AVG_LINE: int = int(os.getenv("CODELENS_MINIFIED_AVG_LINE", "300"))
     MINIFIED_MAX_LINE: int = int(os.getenv("CODELENS_MINIFIED_MAX_LINE", "10000"))
+
+    # How long a write waits for a competing writer before giving up with a
+    # clear IndexBusyError instead of a bare "database is locked".
+    DB_BUSY_TIMEOUT_S: float = float(os.getenv("CODELENS_DB_BUSY_TIMEOUT", "10"))

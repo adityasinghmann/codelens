@@ -1,55 +1,29 @@
-#!/bin/bash
-# ─────────────────────────────────────────────────
-#  CodeLens — Quick Start (dev / demo mode)
-#  Starts Ollama + FastAPI backend in one command
-# ─────────────────────────────────────────────────
-set -e
+#!/usr/bin/env bash
+# CodeLens - run the backend from the project .venv (created by ./setup.sh).
+#
+# Ollama is optional: if it is installed but not running it is started, and if
+# it is absent the backend runs in keyword-only mode. Nothing is downloaded.
+set -euo pipefail
+cd "$(dirname "$0")"
 
-PYTHON=""
-OLLAMA_BIN=""
+PORT="${CODELENS_PORT:-8000}"
+[ -x .venv/bin/python ] || { echo "No .venv - run ./setup.sh first"; exit 1; }
 
-GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
-ok()   { echo -e "${GREEN}✅ $*${NC}"; }
-warn() { echo -e "${YELLOW}⚠️  $*${NC}"; }
-fail() { echo -e "${RED}❌ $*${NC}"; exit 1; }
-
-# Detect Python
-for py in /usr/local/bin/python3.11 /usr/local/bin/python3.12 python3.11 python3.12 python3; do
-    if command -v "$py" &>/dev/null; then PYTHON="$py"; break; fi
-done
-[ -z "$PYTHON" ] && fail "Python 3.10+ not found"
-
-# Detect Ollama
-for b in "/Applications/Ollama.app/Contents/Resources/ollama" ollama /usr/local/bin/ollama; do
-    if [ -x "$b" ] || command -v "$b" &>/dev/null; then OLLAMA_BIN="$b"; break; fi
-done
-[ -z "$OLLAMA_BIN" ] && fail "Ollama not found — run ./setup.sh first"
-export PATH="$(dirname "$OLLAMA_BIN"):$PATH"
-
-# Start Ollama if not running
-if ! curl -s http://localhost:11434/api/tags >/dev/null 2>&1; then
-    warn "Starting Ollama..."
-    "$OLLAMA_BIN" serve >/tmp/ollama-codelens.log 2>&1 &
-    sleep 3
+if command -v ollama >/dev/null 2>&1; then
+    if ! curl -fs "${OLLAMA_HOST:-http://localhost:11434}/api/tags" >/dev/null 2>&1; then
+        echo "Starting Ollama in the background (log: /tmp/ollama-codelens.log)"
+        ollama serve >/tmp/ollama-codelens.log 2>&1 &
+        for _ in $(seq 1 20); do
+            curl -fs "${OLLAMA_HOST:-http://localhost:11434}/api/tags" >/dev/null 2>&1 && break
+            sleep 0.5
+        done
+    fi
+    echo "Mode: hybrid (semantic + keyword) if the embedding model is pulled"
+else
+    echo "Mode: keyword-only (Ollama not installed)"
 fi
-ok "Ollama running"
 
-# Check nomic-embed-text
-if ! "$OLLAMA_BIN" list 2>/dev/null | grep -q "nomic-embed-text"; then
-    warn "Pulling nomic-embed-text..."
-    "$OLLAMA_BIN" pull nomic-embed-text
-fi
-ok "nomic-embed-text ready"
-
-# Init index dir
-mkdir -p ./.codelens_index
-
-# Start FastAPI backend
-echo ""
-ok "Starting CodeLens backend on http://localhost:8000"
-echo "   POST /index  — index a repo"
-echo "   POST /query  — semantic search"
-echo "   GET  /status — chunk count + watcher status"
-echo "   GET  /health — ollama + index health"
-echo ""
-exec "$PYTHON" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+export CODELENS_INDEX_PATH="${CODELENS_INDEX_PATH:-$PWD/.codelens_index}"
+echo "Index: $CODELENS_INDEX_PATH"
+echo "Backend: http://127.0.0.1:${PORT}  (GET /health, POST /index, POST /query)"
+exec .venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port "$PORT"

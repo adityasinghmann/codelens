@@ -26,6 +26,10 @@ export interface QueryRequest {
     /** 1..20 inclusive; the backend rejects anything outside that range. */
     top_k: number;
     explain: boolean;
+    /** hybrid (default), semantic or keyword. */
+    mode?: 'hybrid' | 'semantic' | 'keyword';
+    /** Search-as-you-type: the final word is matched as a prefix. */
+    live?: boolean;
     /**
      * Repository to search. Results are always scoped to exactly one
      * repository; omitting this searches the most recently indexed one.
@@ -42,18 +46,27 @@ export interface QueryRequest {
 
 /** One search hit. */
 export interface QueryResult {
+    chunk_id: string;
     symbol_name: string;
     /** Dotted path, e.g. "module.Class.method". */
     qualified_name: string;
     /** function | method | class | interface | module | ... */
     symbol_type: string;
+    parent_symbol: string | null;
     file_path: string;
     start_line: number;
     end_line: number;
     language: string;
     chunk_text: string;
-    /** Cosine similarity in [0, 1]. A similarity, not a probability. */
-    score: number;
+    /**
+     * Cosine similarity in [0, 1], or null for keyword-only hits.
+     * A similarity, not a probability.
+     */
+    score: number | null;
+    /** Fused reciprocal-rank score that ordered the results. */
+    rank_score: number | null;
+    /** Which search found it. */
+    match: 'semantic' | 'keyword' | 'both' | 'filter';
 }
 
 /** POST /query response body. */
@@ -62,6 +75,12 @@ export interface QueryResponse {
     explain_text: string | null;
     query_ms: number;
     total_indexed: number;
+    /** What actually ran: hybrid, semantic, keyword, filter or none. */
+    mode: string;
+    /** Why the answer is degraded (e.g. Ollama down); empty otherwise. */
+    warnings: string[];
+    /** Query tokens, for highlighting. */
+    terms: string[];
 }
 
 /** GET /status response body. */
@@ -82,6 +101,11 @@ export interface HealthResponse {
     /** Whether the local index directory is present and readable. */
     index: boolean;
     ollama_error: string | null;
+    /** hybrid when Ollama answers and the model is pulled, else keyword_only. */
+    mode: 'hybrid' | 'keyword_only';
+    embed_model: string;
+    embed_model_pulled: boolean;
+    vector_backend: string;
 }
 
 /**
@@ -89,7 +113,13 @@ export interface HealthResponse {
  * They are not FastAPI response models, so the backend emits them as plain
  * dicts from indexer_worker(); the shapes below are that emission.
  */
-export type IndexEvent = IndexProgressEvent | IndexCompleteEvent | IndexErrorEvent;
+export type IndexEvent = IndexProgressEvent | IndexCompleteEvent | IndexErrorEvent | IndexNoticeEvent;
+
+/** Informational, not an error - e.g. "indexing for keyword search only". */
+export interface IndexNoticeEvent {
+    type: 'notice';
+    message: string;
+}
 
 export interface IndexProgressEvent {
     type: 'progress';
@@ -112,6 +142,12 @@ export interface IndexCompleteEvent {
     /** Chunks that could not be embedded or stored. */
     failed: number;
     duration_ms: number;
+    /** Chunks with a vector, out of indexed_chunks. */
+    embedded_chunks: number;
+    indexed_chunks: number;
+    mode: 'hybrid' | 'keyword_only';
+    /** Files left out of the walk, by reason (gitignored, too_large, ...). */
+    skipped_files: Record<string, number>;
 }
 
 export interface IndexErrorEvent {

@@ -33,7 +33,13 @@ def client(store, fake_embedder, monkeypatch):
     async def fake_probe(timeout: float = 1.5):
         return True, None
 
+    async def fake_probe_models(timeout: float = 1.5):
+        return True, None, True
+
     monkeypatch.setattr(main_module, "probe_ollama", fake_probe)
+    monkeypatch.setattr(main_module, "probe_ollama_models", fake_probe_models)
+    # The index worker probes synchronously before deciding whether to embed.
+    monkeypatch.setattr(main_module, "probe_ollama_sync", lambda timeout=1.5: (True, None))
     monkeypatch.setattr(main_module, "global_indexer", None)
     monkeypatch.setattr(main_module, "_active_indexing", set())
 
@@ -311,3 +317,71 @@ def test_cors_does_not_allow_an_arbitrary_web_origin(client):
 
 def test_requests_without_an_origin_still_work(client):
     assert client.get("/health").status_code == 200
+
+
+# --- hybrid / offline contract (phases 2.1, 2.2) ---------------------------
+
+def test_health_reports_mode_and_vector_backend(client):
+    body = client.get("/health").json()
+    assert body["mode"] == "hybrid"
+    assert body["embed_model_pulled"] is True
+    assert body["vector_backend"] in {"numpy", "sqlite-vec"}
+
+
+def test_health_reports_keyword_only_when_ollama_is_down(client, monkeypatch):
+    async def down(timeout: float = 1.5):
+        return False, "connection refused", False
+    monkeypatch.setattr(main_module, "probe_ollama_models", down)
+    body = client.get("/health").json()
+    assert body["ollama"] is False
+    assert body["mode"] == "keyword_only"
+
+
+def test_offline_index_then_keyword_search_end_to_end(client, make_repo, monkeypatch, embed_calls):
+    """No Ollama at all: index, then search, and get real results."""
+    monkeypatch.setattr(main_module, "probe_ollama_sync",
+                        lambda timeout=1.5: (False, "Ollama is not reachable"))
+    repo = make_repo({"m.py": SAMPLE})
+    events = sse_events(client.post("/index", json={"repo_path": repo}))
+
+    notices = [e for e in events if e["type"] == "notice"]
+    assert notices and "keyword search only" in notices[0]["message"]
+    complete = events[-1]
+    assert complete["type"] == "complete"
+    assert complete["mode"] == "keyword_only"
+    assert complete["indexed_chunks"] == 2 and complete["embedded_chunks"] == 0
+    assert embed_calls == []  # nothing was even attempted
+
+    body = client.post("/query", json={"query": "alpha_two", "repo_path": repo}).json()
+    assert body["mode"] == "keyword"
+    assert body["warnings"]
+    assert body["results"][0]["symbol_name"] == "alpha_two"
+    assert body["results"][0]["score"] is None
+    assert body["results"][0]["match"] == "keyword"
+
+
+def test_query_response_carries_rank_and_match(client, make_repo, stub_query_embedding):
+    repo = make_repo({"m.py": SAMPLE})
+    sse_events(client.post("/index", json={"repo_path": repo}))
+    stub_query_embedding("anything")
+    body = client.post("/query", json={"query": "second function", "repo_path": repo}).json()
+    assert body["mode"] == "hybrid"
+    assert body["warnings"] == []
+    assert "second" in body["terms"]
+    first = body["results"][0]
+    assert first["symbol_name"] == "alpha_two"
+    assert first["match"] in {"keyword", "both"}
+    assert first["rank_score"] > 0
+
+
+def test_query_mode_keyword_never_embeds(client, make_repo, monkeypatch):
+    from backend import query as query_module
+    repo = make_repo({"m.py": SAMPLE})
+    sse_events(client.post("/index", json={"repo_path": repo}))
+
+    async def boom(text):
+        raise AssertionError("keyword mode must not embed")
+    monkeypatch.setattr(query_module, "embed_query", boom)
+    body = client.post("/query", json={"query": "alpha", "repo_path": repo,
+                                       "mode": "keyword"}).json()
+    assert body["mode"] == "keyword" and body["results"]
