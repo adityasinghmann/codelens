@@ -120,6 +120,8 @@ class Indexer:
         #: keyword search only. Set from an Ollama probe at the start of a run,
         #: so an offline machine does not wait out one timeout per chunk.
         self.embedding_enabled = True
+        #: Why the watcher is not running, if it failed to start.
+        self.watch_error: Optional[str] = None
 
     @property
     def ollama_client(self) -> AsyncClient:
@@ -343,16 +345,44 @@ class Indexer:
         self.db.delete_file(self.repo_id, rel)
         logger.info("Removed <%s> from repo %s", rel, self.repo_id[:8])
 
-    def start_watchdog(self, debounce_seconds: float = 0.5):
-        if self.observer is not None:
-            return
-        self.worker = _IndexWorker(self, debounce_seconds=debounce_seconds)
-        self.worker.start()
-        handler = RepoEventHandler(self, self.worker)
-        self.observer = Observer()
-        self.observer.schedule(handler, self.repo_path, recursive=True)
-        self.observer.start()
-        logger.info(f"Watchdog watching: {self.repo_path}")
+    @property
+    def watching(self) -> bool:
+        """True only while an observer is actually running."""
+        return self.observer is not None and self.observer.is_alive()
+
+    def start_watchdog(self, debounce_seconds: float = 0.5) -> bool:
+        """
+        Start watching the repository. Returns whether watching started.
+
+        A watcher that cannot start - inotify watch limit reached, a network
+        drive that does not support notifications, permissions - must not fail
+        the index it follows, and must not leave a half-built observer behind
+        that /status would report as "watching".
+        """
+        if self.watching:
+            return True
+        worker = _IndexWorker(self, debounce_seconds=debounce_seconds)
+        observer = Observer()
+        try:
+            worker.start()
+            observer.schedule(RepoEventHandler(self, worker), self.repo_path, recursive=True)
+            observer.start()
+        except Exception as e:
+            logger.warning("File watcher could not start for %s: %s. The index is "
+                           "complete but will not update on save until the next index.",
+                           self.repo_path, e)
+            try:
+                worker.stop()
+            except Exception:
+                pass
+            self.observer = None
+            self.worker = None
+            self.watch_error = str(e) or type(e).__name__
+            return False
+        self.worker, self.observer = worker, observer
+        self.watch_error = None
+        logger.info("Watchdog watching: %s", self.repo_path)
+        return True
 
     def stop_watchdog(self):
         if self.observer is not None:

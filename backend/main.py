@@ -20,10 +20,12 @@ from dotenv import load_dotenv
 # Load explicitly before importing internal config
 load_dotenv()
 
+from backend import __version__, API_VERSION
 from backend.config import Settings
-from backend.db_client import get_db, repo_id_for, normalize_root
+from backend.db_client import get_db, repo_id_for, normalize_root, IndexBusyError, SCHEMA_VERSION
 from backend.indexer import Indexer, chunk_file
-from backend.query import run_query, EmbeddingModelMismatch
+from backend.query import run_query, EmbeddingModelMismatch, ExplainError, _chat
+from backend.suggest import suggest as build_suggestions
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,10 @@ global_indexer: Indexer | None = None
 # concurrently - that falls out of the per-repo scoping and needs no queue.
 _active_indexing: set[str] = set()
 _active_lock = threading.Lock()
+
+# repo_ids whose in-flight index should stop at the next file boundary. Set by
+# POST /index/cancel, and when the client hangs up on the event stream.
+_cancel_requested: set[str] = set()
 
 def _model_listed(payload, model: str) -> bool:
     """Whether Ollama's /api/tags lists `model` (with or without a :tag)."""
@@ -146,6 +152,8 @@ async def lifespan(app: FastAPI):
     if recent and os.path.isdir(recent["root_path"]):
         logger.info("Restoring live file watcher for: %s", recent["root_path"])
         global_indexer = Indexer(recent["root_path"])
+        # start_watchdog() reports failure rather than raising; a backend
+        # that cannot watch must still start and serve searches.
         global_indexer.start_watchdog()
 
     yield
@@ -154,7 +162,34 @@ async def lifespan(app: FastAPI):
     if global_indexer is not None:
         global_indexer.stop_watchdog()
 
-app = FastAPI(title="CodeLens Offline Core", lifespan=lifespan)
+app = FastAPI(title="CodeLens", version=__version__, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def require_loopback_host(request: Request, call_next):
+    """
+    Reject requests whose Host header is not a loopback name.
+
+    Binding 127.0.0.1 stops other machines from connecting, but not a web page
+    in the user's own browser: with DNS rebinding, evil.example resolves first
+    to the attacker and then to 127.0.0.1, so the page's requests reach this
+    server with `Host: evil.example:8000` and same-origin with the page - CORS
+    never applies. Checking Host closes that hole. The extension and curl
+    always send 127.0.0.1 or localhost.
+    """
+    host = (request.headers.get("host") or "").strip().lower()
+    if host.startswith("["):                      # [::1]:8000
+        name = host.split("]", 1)[0] + "]"
+    else:
+        name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    if name not in Settings.ALLOWED_HOSTS:
+        return JSONResponse(status_code=400, content={
+            "error": "InvalidHost",
+            "detail": f"Host {host!r} is not allowed; CodeLens only answers on loopback "
+                      f"({', '.join(sorted(Settings.ALLOWED_HOSTS))}).",
+        })
+    return await call_next(request)
+
 
 # The backend binds 127.0.0.1 and serves exactly one client: the extension's
 # webview. VS Code webviews send Origin: vscode-webview://<uuid>, and requests
@@ -169,6 +204,12 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],
 )
+
+@app.exception_handler(IndexBusyError)
+async def busy_handler(request: Request, exc: IndexBusyError):
+    # 503: transient, and the detail says exactly what holds the lock.
+    return JSONResponse(status_code=503, content={"error": "IndexBusyError", "detail": str(exc)})
+
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
@@ -268,10 +309,26 @@ class StatusResponse(BaseModel):
     db_path: str
     embed_model: str
     watching: bool
+    # Chunks of that repository with a vector; semantic search sees only these.
+    embedded_chunks: int = 0
+    indexed_files: int = 0
+    # Why the watcher is not running, when it failed to start.
+    watch_error: str | None = None
+    schema_version: int = SCHEMA_VERSION
+    # Size of the index directory on disk, in bytes.
+    index_bytes: int = 0
+    repositories: int = 0
+    indexing: bool = False
 
 
 class HealthResponse(BaseModel):
     """Body of the GET /health response."""
+    # Identity. The extension adopts a server already on its port only if
+    # these say it is a compatible CodeLens backend - not just anything that
+    # answers /health.
+    service: Literal["codelens"] = "codelens"
+    version: str = __version__
+    api_version: int = API_VERSION
     ollama: bool
     index: bool
     ollama_error: str | None = None
@@ -282,6 +339,42 @@ class HealthResponse(BaseModel):
     embed_model_pulled: bool = False
     # How vector similarity is computed: "numpy" or "sqlite-vec".
     vector_backend: str = "numpy"
+
+class RepoRequest(BaseModel):
+    """Body of the endpoints that act on one repository."""
+    repo_path: str
+
+
+class ExplainRequest(BaseModel):
+    """
+    Body of POST /explain: one piece of code, explained on its own.
+
+    No search is involved and no search filters are ever sent to the model.
+    """
+    code: str = Field(..., min_length=1, max_length=50_000)
+    file_path: str = ""
+    symbol_name: str = ""
+    language: str = ""
+    # The search that led here, if any, so the answer can relate to it.
+    question: str | None = None
+
+
+class ExplainResponse(BaseModel):
+    explanation: str
+    model: str
+    explain_ms: int
+
+
+class Suggestion(BaseModel):
+    query: str
+    why: str
+
+
+class SuggestResponse(BaseModel):
+    suggestions: list[Suggestion]
+    languages: list[str]
+    kinds: list[str]
+
 
 def indexer_worker(repo_path: str, repo_id: str, force: bool,
                    q: asyncio.Queue, main_loop: asyncio.AbstractEventLoop):
@@ -324,8 +417,13 @@ def indexer_worker(repo_path: str, repo_id: str, force: bool,
         local_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(local_loop)
 
+        cancelled = False
         for file_path in files:
+            if repo_id in _cancel_requested:
+                cancelled = True
+                break
             rel = os.path.relpath(file_path, repo_path)
+            parsed = None
             try:
                 parsed = chunk_file(file_path, repo_path, indexer.repo_id)
                 rel = parsed.rel_path
@@ -337,7 +435,7 @@ def indexer_worker(repo_path: str, repo_id: str, force: bool,
             except Exception as err:
                 # A file that could not be parsed or stored at all counts as a
                 # failure of every chunk it would have produced.
-                failed += max(1, len(parsed.chunks) if "parsed" in dir() else 1)
+                failed += max(1, len(parsed.chunks) if parsed is not None else 1)
                 send({"type": "error", "message": str(err), "file": rel})
             finally:
                 # Count the file as processed even when it failed, so the
@@ -354,10 +452,24 @@ def indexer_worker(repo_path: str, repo_id: str, force: bool,
 
         local_loop.close()
 
+        duration = int((time.time() - start_time) * 1000)
+        if cancelled:
+            # Everything processed so far is consistent and searchable: each
+            # file is reconciled as a unit. The rest is picked up next time.
+            db.set_index_metadata(indexer.repo_id, status="partial")
+            send({"type": "cancelled", "processed_files": processed_files,
+                  "total_files": total_files, "duration_ms": duration})
+            return
+
         db.set_index_metadata(indexer.repo_id, status="ready")
         db.touch_repository(indexer.repo_id)
 
-        duration = int((time.time() - start_time) * 1000)
+        global global_indexer
+        if global_indexer is not None and global_indexer.repo_id != indexer.repo_id:
+            global_indexer.stop_watchdog()
+        global_indexer = indexer
+        watching = global_indexer.start_watchdog()
+
         send({
             "type": "complete",
             "total_files": total_files,
@@ -375,13 +487,11 @@ def indexer_worker(repo_path: str, repo_id: str, force: bool,
             "indexed_chunks": db.count(indexer.repo_id),
             "mode": "hybrid" if db.has_embeddings(indexer.repo_id) else "keyword_only",
             "skipped_files": indexer.last_skipped,
+            # False when the watcher could not start: the index is complete
+            # but will not follow edits. watch_error says why.
+            "watching": watching,
+            "watch_error": indexer.watch_error,
         })
-
-        global global_indexer
-        if global_indexer is not None and global_indexer.repo_id != indexer.repo_id:
-            global_indexer.stop_watchdog()
-        global_indexer = indexer
-        global_indexer.start_watchdog()
 
     except Exception as e:
         logger.exception("Indexing failed for %s", repo_path)
@@ -389,6 +499,7 @@ def indexer_worker(repo_path: str, repo_id: str, force: bool,
     finally:
         with _active_lock:
             _active_indexing.discard(repo_id)
+            _cancel_requested.discard(repo_id)
         send(None)
 
 
@@ -435,6 +546,15 @@ async def api_index(req: IndexRequest):
             )
         _active_indexing.add(repo_id)
 
+    # Touch the store before streaming starts, so a locked index is a clean
+    # 503 response rather than an error event in the middle of a 200 stream.
+    try:
+        get_db().ensure_repository(repo_path)
+    except IndexBusyError:
+        with _active_lock:
+            _active_indexing.discard(repo_id)
+        raise
+
     q: asyncio.Queue = asyncio.Queue()
     main_loop = asyncio.get_running_loop()
 
@@ -446,11 +566,22 @@ async def api_index(req: IndexRequest):
     t.start()
 
     async def sse_gen():
-        while True:
-            event = await q.get()
-            if event is None:
-                break
-            yield f"data: {json.dumps(event)}\n\n"
+        finished = False
+        try:
+            while True:
+                event = await q.get()
+                if event is None:
+                    finished = True
+                    break
+                yield f"data: {json.dumps(event)}\n\n"
+        finally:
+            # The client hung up (window closed, user cancelled the
+            # notification): stop the worker at the next file instead of
+            # embedding a whole repository nobody is waiting for.
+            if not finished:
+                with _active_lock:
+                    if repo_id in _active_indexing:
+                        _cancel_requested.add(repo_id)
 
     return StreamingResponse(sse_gen(), media_type="text/event-stream")
 
@@ -513,14 +644,119 @@ async def api_status():
     else:
         repo = db.most_recent_repository()
 
+    watching = global_indexer is not None and global_indexer.watching
     return {
         "indexed_chunks": db.count(repo["repo_id"]) if repo else 0,
+        "embedded_chunks": db.count_embedded(repo["repo_id"]) if repo else 0,
+        "indexed_files": db.count_files(repo["repo_id"]) if repo else 0,
         "last_indexed": repo["updated_at"] if repo else None,
         "repo_path": repo["root_path"] if repo else None,
         "db_path": Settings.INDEX_PATH,
         "embed_model": Settings.EMBED_MODEL,
-        "watching": global_indexer is not None and global_indexer.observer is not None,
+        "watching": watching,
+        "watch_error": None if watching or global_indexer is None else global_indexer.watch_error,
+        "index_bytes": _dir_size(Settings.INDEX_PATH),
+        "repositories": len(db.list_repositories()),
+        "indexing": bool(_active_indexing),
     }
+
+
+def _dir_size(path: str) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+@app.post("/index/cancel")
+async def api_index_cancel(req: RepoRequest):
+    """Ask an in-flight index of this repository to stop at the next file."""
+    repo_id = repo_id_for(validate_repo_path(req.repo_path))
+    with _active_lock:
+        running = repo_id in _active_indexing
+        if running:
+            _cancel_requested.add(repo_id)
+    return {"cancelled": running}
+
+
+@app.post("/clear")
+async def api_clear(req: RepoRequest):
+    """Forget one repository's index entirely. Other repositories are untouched."""
+    global global_indexer
+    repo_id = repo_id_for(validate_repo_path(req.repo_path))
+    with _active_lock:
+        if repo_id in _active_indexing:
+            raise HTTPException(status_code=409, detail="An index of this repository is running; cancel it first.")
+    if global_indexer is not None and global_indexer.repo_id == repo_id:
+        global_indexer.stop_watchdog()
+        global_indexer = None
+    get_db().delete_repository(repo_id)
+    return {"cleared": True}
+
+
+@app.post("/clear_all")
+async def api_clear_all():
+    """Forget every repository. Used by "CodeLens: Clear All Data"."""
+    global global_indexer
+    with _active_lock:
+        if _active_indexing:
+            raise HTTPException(status_code=409, detail="An index is running; cancel it first.")
+    if global_indexer is not None:
+        global_indexer.stop_watchdog()
+        global_indexer = None
+    db = get_db()
+    for repo in db.list_repositories():
+        db.delete_repository(repo["repo_id"])
+    return {"cleared": True}
+
+
+@app.get("/repositories")
+async def api_repositories():
+    db = get_db()
+    return {"repositories": [
+        {**r, "indexed_chunks": db.count(r["repo_id"]),
+         "embedded_chunks": db.count_embedded(r["repo_id"])}
+        for r in db.list_repositories()]}
+
+
+@app.get("/suggest", response_model=SuggestResponse)
+async def api_suggest(repo_path: str | None = None):
+    """Example queries built from this repository's own symbols."""
+    db = get_db()
+    repo_id = resolve_repo_id(repo_path)
+    return build_suggestions(db, repo_id)
+
+
+@app.post("/explain", response_model=ExplainResponse)
+async def api_explain(req: ExplainRequest):
+    """
+    Explain one chunk or editor selection with the local chat model.
+
+    503 with an actionable message when the model is unavailable - e.g.
+    "model not pulled: run `ollama pull mistral`".
+    """
+    where = " ".join(p for p in (req.file_path, f"({req.symbol_name})" if req.symbol_name else "") if p)
+    lang = f"{req.language} " if req.language and req.language not in {"text", "window"} else ""
+    ask = (f"\n\nThe user was searching for: {req.question}. Say how this code relates to that."
+           if req.question else "")
+    messages = [
+        {"role": "system", "content": "You explain code to a developer reading it for the first "
+                                      "time. In 3-5 sentences say what it does, its inputs and "
+                                      "outputs, and anything surprising. Plain text, no headings."},
+        {"role": "user", "content": f"{lang}code{' from ' + where if where else ''}:\n\n"
+                                    f"{req.code[:6000]}{ask}"},
+    ]
+    start = time.time()
+    try:
+        text = await _chat(messages)
+    except ExplainError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    return {"explanation": text, "model": Settings.EXPLAIN_MODEL,
+            "explain_ms": int((time.time() - start) * 1000)}
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -544,4 +780,4 @@ async def api_health():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("backend.main:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("backend.main:app", host="127.0.0.1", port=8000)

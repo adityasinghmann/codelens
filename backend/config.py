@@ -54,3 +54,12 @@ class Settings:
     # extension loads and numpy otherwise; "numpy" or "sqlite-vec" force one.
     # Both are exact. See backend/db_client.py.
     VECTOR_BACKEND: str = os.getenv("CODELENS_VECTOR_BACKEND", "auto")
+
+    # Host header names the API answers to. Anything else is refused, which
+    # blocks DNS-rebinding attacks from web pages (see backend/main.py).
+    # Extend with CODELENS_ALLOWED_HOSTS (comma-separated) only for a deliberate
+    # setup such as a reverse proxy on the same machine.
+    ALLOWED_HOSTS: frozenset = frozenset(
+        {"127.0.0.1", "localhost", "[::1]"}
+        | {h.strip().lower() for h in os.getenv("CODELENS_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    )

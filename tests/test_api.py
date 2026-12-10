@@ -45,7 +45,10 @@ def client(store, fake_embedder, monkeypatch):
 
     # Never start a real watchdog from an API-driven index.
     from backend.indexer import Indexer
-    monkeypatch.setattr(Indexer, "start_watchdog", lambda self, *a, **k: None)
+    monkeypatch.setattr(Indexer, "start_watchdog", lambda self, *a, **k: False)
+    # TestClient sends Host: testserver; production allows loopback names only.
+    from backend.config import Settings
+    monkeypatch.setattr(Settings, "ALLOWED_HOSTS", Settings.ALLOWED_HOSTS | {"testserver"})
     monkeypatch.setattr(Indexer, "stop_watchdog", lambda self, *a, **k: None)
 
     with TestClient(main_module.app) as test_client:
