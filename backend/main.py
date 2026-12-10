@@ -254,6 +254,9 @@ class QueryResponse(BaseModel):
     warnings: list[str] = []
     # Query tokens, for highlighting matches in the UI.
     terms: list[str] = []
+    # Filters understood from the query string and the structured fields:
+    # {"in": [...], "not_in": [...], "lang": [...], "kind": [...]}.
+    filters: dict[str, list[str]] = {}
 
 
 class StatusResponse(BaseModel):
@@ -495,6 +498,7 @@ async def api_query(req: QueryRequest):
         "mode": data.get("mode", "hybrid"),
         "warnings": data.get("warnings", []),
         "terms": data.get("terms", []),
+        "filters": data.get("filters", {}),
     }
 
 

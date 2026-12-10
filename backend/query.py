@@ -105,6 +105,89 @@ class SearchPlan:
     text: str
     filters: SearchFilters = field(default_factory=SearchFilters)
 
+    def describe(self) -> Dict[str, List[str]]:
+        f = self.filters
+        out = {"in": list(f.include_paths), "not_in": list(f.exclude_paths),
+               "lang": list(f.languages), "kind": list(f.kinds)}
+        if f.path_prefix:
+            out["path_prefix"] = [f.path_prefix]
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Query language
+#
+#     retry logic in:backend -in:tests lang:py kind:function
+#
+# Filters are split from the text and become one SearchFilters, applied to
+# both halves of the search before anything is scored.
+# ---------------------------------------------------------------------------
+
+#: `lang:` value -> the language labels the parser stores.
+LANG_ALIASES: Dict[str, List[str]] = {
+    "py": ["python"], "python": ["python"],
+    "ts": ["typescript", "tsx"], "typescript": ["typescript", "tsx"], "tsx": ["tsx"],
+    "js": ["javascript"], "javascript": ["javascript"], "jsx": ["javascript"],
+    "go": ["go"], "golang": ["go"],
+    "rs": ["rust"], "rust": ["rust"],
+    "java": ["java"],
+    "c": ["c"], "h": ["c", "cpp"],
+    "cpp": ["cpp"], "c++": ["cpp"], "cc": ["cpp"], "cxx": ["cpp"], "hpp": ["cpp"],
+    "cu": ["cuda"], "cuda": ["cuda"], "cuh": ["cuda"],
+    "md": ["markdown"], "markdown": ["markdown"], "docs": ["markdown", "text"],
+    "yaml": ["yaml"], "yml": ["yaml"], "toml": ["toml"],
+    "txt": ["text"], "text": ["text"],
+}
+
+#: `kind:` value -> the symbol_type values the parser stores.
+KIND_ALIASES: Dict[str, List[str]] = {
+    "function": ["function"], "fn": ["function"], "func": ["function"], "def": ["function"],
+    "method": ["method", "constructor"], "constructor": ["constructor"], "ctor": ["constructor"],
+    "class": ["class"], "interface": ["interface"], "trait": ["interface"],
+    "type": ["type", "struct", "interface", "enum"], "struct": ["struct"], "enum": ["enum"],
+    "impl": ["impl"], "module": ["module"], "namespace": ["module"],
+    "section": ["section"], "heading": ["section"], "doc": ["section", "window"],
+    "window": ["window"], "block": ["window"],
+}
+
+# A filter token: optional '-', a known key, ':', then a quoted or bare value.
+# Must start the query or follow whitespace, so "http://x" or "12:30" are
+# never read as filters (the key must also be one of in/lang/kind).
+_FILTER = re.compile(r'(?:(?<=\s)|^)(-?)(in|lang|kind):(?:"([^"]*)"?|(\S*))', re.IGNORECASE)
+
+
+def parse_query(raw: str) -> SearchPlan:
+    """
+    Split `in:`, `-in:`, `lang:` and `kind:` filters out of a query string.
+
+    A filter whose value is empty or not (yet) a known alias - `lang:pyth`
+    while it is still being typed - is dropped, not searched as text, so
+    search-as-you-type results do not empty out mid-keystroke. `-lang:` and
+    `-kind:` are accepted and ignored the same way. Unknown keys stay text.
+    """
+    filters = SearchFilters()
+
+    def take(m: "re.Match[str]") -> str:
+        negated, key = m.group(1) == "-", m.group(2).lower()
+        quoted, bare = m.group(3), m.group(4)
+        value = (quoted if quoted is not None else bare or "").strip().strip("/")
+        if not value:
+            return " "
+        if key == "in":
+            (filters.exclude_paths if negated else filters.include_paths).append(value)
+        elif key == "lang" and not negated:
+            for lang in LANG_ALIASES.get(value.lower(), []):
+                if lang not in filters.languages:
+                    filters.languages.append(lang)
+        elif key == "kind" and not negated:
+            for kind in KIND_ALIASES.get(value.lower(), []):
+                if kind not in filters.kinds:
+                    filters.kinds.append(kind)
+        return " "
+
+    text = re.sub(r"\s+", " ", _FILTER.sub(take, raw)).strip()
+    return SearchPlan(text=text, filters=filters)
+
 
 def _overlap(a: Dict[str, Any], b: Dict[str, Any]) -> float:
     """Fraction of the shorter chunk's lines that the two chunks share."""
@@ -321,11 +404,11 @@ async def run_query(
     """
     legacy = SearchFilters.from_legacy(language, path_prefix, symbol_type)
     if plan is None:
-        plan = SearchPlan(text=query, filters=legacy)
-    else:
-        plan = SearchPlan(text=plan.text, filters=plan.filters.merged(legacy))
+        plan = parse_query(query)
+    plan = SearchPlan(text=plan.text, filters=plan.filters.merged(legacy))
 
     data = await hybrid_search(plan, repo_id, top_k=top_k, mode=mode, live=live)
+    data["filters"] = plan.describe()
 
     explanation: str | None = None
     if explain and data["results"]:
