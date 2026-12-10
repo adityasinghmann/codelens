@@ -359,7 +359,8 @@ class LocalVectorStore:
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                     symbol_name, qualified_name, search_terms, file_path, chunk_text,
-                    content='chunks', content_rowid='id'
+                    content='chunks', content_rowid='id',
+                    tokenize='porter unicode61'
                 );
 
                 -- External-content FTS: the triggers ARE the synchronisation.
