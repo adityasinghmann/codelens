@@ -1,0 +1,19 @@
+{
+  "machine": "GitHub Actions ubuntu-latest, Python 3.13 (two runs on PR #1; the worse of each kept)",
+  "tolerance": 0.2,
+  "baseline": {
+    "cold_start_ms": 722.5,
+    "rss_idle_mb": 86.1,
+    "rss_indexing_mb": 107.6,
+    "reindex_edit_ms": 1.9,
+    "query_p95_ms": 192.6
+  },
+  "local_reference": {
+    "machine": "Linux x86_64, 2 CPUs, Python 3.13 (development container)",
+    "cold_start_ms": 470.5,
+    "rss_idle_mb": 80.1,
+    "rss_indexing_mb": 101.9,
+    "reindex_edit_ms": 1.9,
+    "query_p95_ms": 92.6
+  }
+}

@@ -261,7 +261,12 @@ export async function ensureBackendEnv(context: vscode.ExtensionContext): Promis
                 );
             }
 
-            fs.writeFileSync(stampFile, wantStamp, 'utf-8');
+            // Atomic: write a temp file, then rename over the stamp. A crash or
+            // a second window activating at the same moment can never leave a
+            // half-written stamp that makes a broken venv look current.
+            const tmp = `${stampFile}.${process.pid}.tmp`;
+            fs.writeFileSync(tmp, wantStamp, 'utf-8');
+            fs.renameSync(tmp, stampFile);
         },
     );
 

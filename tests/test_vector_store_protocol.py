@@ -29,7 +29,9 @@ def test_protocol_covers_the_documented_surface():
     names = set(protocol_methods())
     for required in ("upsert_chunks", "delete_chunks", "delete_file",
                      "delete_repository", "search", "get_chunks_for_file",
-                     "set_index_metadata", "get_index_metadata"):
+                     "set_index_metadata", "get_index_metadata",
+                     "keyword_search", "exact_symbols", "vector_search",
+                     "vector_scores", "get_chunks", "set_embeddings"):
         assert required in names, required
 
 
@@ -71,10 +73,22 @@ def test_a_fake_store_can_stand_in_for_the_real_one():
                 self.chunks[chunk["chunk_id"]] = chunk
         def update_chunk_lines(self, updates): pass
         def delete_chunks(self, chunk_ids): pass
+        def set_embeddings(self, items): pass
         def set_index_metadata(self, repo_id, embedding_model=None,
                                embedding_dimension=None, status=None): pass
         def get_index_metadata(self, repo_id): return None
-        def search(self, embedding, repo_id, top_k=10): return []
+        def search(self, embedding, repo_id, top_k=10, language=None, path_prefix=None,
+                   symbol_type=None, filters=None): return []
+        def vector_search(self, embedding, repo_id, k, filters=None): return []
+        def vector_scores(self, embedding, chunk_ids): return {}
+        def keyword_search(self, match, repo_id, k, filters=None): return []
+        def exact_symbols(self, key, repo_id, k, filters=None): return []
+        def list_chunks(self, repo_id, k, filters=None): return list(self.chunks)[:k]
+        def get_chunks(self, chunk_ids):
+            return {c: self.chunks[c] for c in chunk_ids if c in self.chunks}
+        def has_embeddings(self, repo_id): return False
+        def count_embedded(self, repo_id=None): return 0
+        def symbol_names(self, repo_id, limit): return []
         def count(self, repo_id=None): return len(self.chunks)
         def count_files(self, repo_id=None): return 0
 

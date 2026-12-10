@@ -1,26 +1,29 @@
 {
   "name": "codelens",
-  "displayName": "CodeLens \u2014 Offline Semantic Search",
-  "description": "Natural-language semantic search for your codebase. Fully offline: tree-sitter chunking, local Ollama embeddings, local SQLite vector store.",
-  "version": "0.2.0",
-  "publisher": "nikhilmourya",
+  "displayName": "CodeLens — Local Hybrid Code Search",
+  "description": "Search your code by meaning and by name. Tree-sitter chunks, BM25 keywords and optional local Ollama embeddings — fully offline, no telemetry.",
+  "version": "0.5.0",
+  "publisher": "adityasinghmann",
   "repository": {
     "type": "git",
-    "url": "https://github.com/TryingtobeingNikhil/CodeLens.git"
+    "url": "https://github.com/adityasinghmann/codelens.git"
   },
   "engines": {
     "vscode": "^1.86.0"
   },
   "categories": [
-    "Other",
-    "Programming Languages"
+    "Programming Languages",
+    "Other"
   ],
   "keywords": [
-    "semantic search",
     "code search",
+    "semantic search",
+    "hybrid search",
     "offline",
-    "AI",
-    "vector database"
+    "ollama",
+    "tree-sitter",
+    "bm25",
+    "local"
   ],
   "activationEvents": [
     "onStartupFinished"
@@ -31,7 +34,7 @@
       "activitybar": [
         {
           "id": "codelens-sidebar",
-          "title": "CodeLens Search",
+          "title": "CodeLens",
           "icon": "media/codelens-icon.svg"
         }
       ]
@@ -41,29 +44,88 @@
         {
           "type": "webview",
           "id": "codelens.sidebar",
-          "name": "Semantic Search"
+          "name": "Search"
         }
       ]
     },
     "commands": [
       {
         "command": "codelens.search",
-        "title": "CodeLens: Semantic Search",
+        "title": "Search",
+        "category": "CodeLens",
         "icon": "$(search)"
       },
       {
-        "command": "codelens.reindex",
-        "title": "CodeLens: Re-index Workspace",
+        "command": "codelens.searchQuickPick",
+        "title": "Search (Quick Pick)",
+        "category": "CodeLens"
+      },
+      {
+        "command": "codelens.indexWorkspace",
+        "title": "Index Workspace",
+        "category": "CodeLens",
         "icon": "$(sync)"
       },
       {
-        "command": "codelens.showStatus",
-        "title": "CodeLens: Show Status"
+        "command": "codelens.reindex",
+        "title": "Rebuild Index (full)",
+        "category": "CodeLens"
+      },
+      {
+        "command": "codelens.indexAllFolders",
+        "title": "Index All Workspace Folders",
+        "category": "CodeLens"
+      },
+      {
+        "command": "codelens.cancelIndex",
+        "title": "Cancel Indexing",
+        "category": "CodeLens"
+      },
+      {
+        "command": "codelens.explainSelection",
+        "title": "Explain Selection",
+        "category": "CodeLens"
+      },
+      {
+        "command": "codelens.findSimilar",
+        "title": "Find Similar Code",
+        "category": "CodeLens"
       },
       {
         "command": "codelens.restartBackend",
-        "title": "CodeLens: Restart Backend",
+        "title": "Restart Backend",
+        "category": "CodeLens",
         "icon": "$(debug-restart)"
+      },
+      {
+        "command": "codelens.showLogs",
+        "title": "Show Logs",
+        "category": "CodeLens"
+      },
+      {
+        "command": "codelens.doctor",
+        "title": "Doctor",
+        "category": "CodeLens"
+      },
+      {
+        "command": "codelens.reportIssue",
+        "title": "Report Issue",
+        "category": "CodeLens"
+      },
+      {
+        "command": "codelens.clearIndex",
+        "title": "Clear Index",
+        "category": "CodeLens"
+      },
+      {
+        "command": "codelens.clearAllData",
+        "title": "Clear All Data",
+        "category": "CodeLens"
+      },
+      {
+        "command": "codelens.showStatus",
+        "title": "Show Status",
+        "category": "CodeLens"
       }
     ],
     "configuration": {
@@ -96,17 +158,204 @@
           "default": 30,
           "minimum": 1,
           "description": "How long to wait for the backend to answer /health before reporting a startup failure."
+        },
+        "codelens.autoIndex": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "always",
+            "never"
+          ],
+          "default": "ask",
+          "enumDescriptions": [
+            "Ask once per workspace, and remember the answer.",
+            "Index new workspaces automatically.",
+            "Only index when you run \"CodeLens: Index Workspace\"."
+          ],
+          "description": "Whether to index a workspace when it is opened. Already-indexed folders get a quick incremental pass either way unless this is \"never\"."
+        },
+        "codelens.searchScope": {
+          "type": "string",
+          "enum": [
+            "activeFolder",
+            "allFolders"
+          ],
+          "default": "activeFolder",
+          "enumDescriptions": [
+            "Search the workspace folder of the active editor.",
+            "Search every folder of a multi-root workspace and merge the results."
+          ],
+          "description": "Which workspace folders a search covers."
+        },
+        "codelens.searchMode": {
+          "type": "string",
+          "enum": [
+            "hybrid",
+            "semantic",
+            "keyword"
+          ],
+          "default": "hybrid",
+          "description": "Default search mode. Without Ollama every mode runs as keyword search."
+        },
+        "codelens.topK": {
+          "type": "integer",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 20,
+          "description": "Results per search."
+        },
+        "codelens.embedModel": {
+          "type": "string",
+          "default": "nomic-embed-text",
+          "markdownDescription": "Ollama embedding model. Changing it requires a full re-index (`CodeLens: Rebuild Index`)."
+        },
+        "codelens.explainModel": {
+          "type": "string",
+          "default": "mistral",
+          "description": "Ollama chat model used by Explain."
+        },
+        "codelens.maxFileSizeKB": {
+          "type": "integer",
+          "default": 1000,
+          "minimum": 1,
+          "description": "Files larger than this are not indexed."
+        },
+        "codelens.autoRestart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Restart the backend automatically after a crash (up to 3 times in 5 minutes)."
+        },
+        "codelens.logLevel": {
+          "type": "string",
+          "enum": [
+            "error",
+            "warn",
+            "info",
+            "debug"
+          ],
+          "default": "info",
+          "description": "Verbosity of the CodeLens output channel."
         }
       }
     },
     "menus": {
-      "editor/title": [
+      "view/title": [
         {
-          "command": "codelens.reindex",
-          "group": "navigation"
+          "command": "codelens.indexWorkspace",
+          "when": "view == codelens.sidebar",
+          "group": "navigation@1"
+        },
+        {
+          "command": "codelens.doctor",
+          "when": "view == codelens.sidebar",
+          "group": "more@1"
+        },
+        {
+          "command": "codelens.showLogs",
+          "when": "view == codelens.sidebar",
+          "group": "more@2"
+        },
+        {
+          "command": "codelens.restartBackend",
+          "when": "view == codelens.sidebar",
+          "group": "more@3"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "codelens.explainSelection",
+          "when": "editorHasSelection",
+          "group": "codelens@1"
+        },
+        {
+          "command": "codelens.findSimilar",
+          "when": "editorHasSelection",
+          "group": "codelens@2"
         }
       ]
-    }
+    },
+    "keybindings": [
+      {
+        "command": "codelens.search",
+        "key": "ctrl+shift+alt+f",
+        "mac": "cmd+shift+alt+f"
+      },
+      {
+        "command": "codelens.explainSelection",
+        "key": "ctrl+shift+alt+e",
+        "mac": "cmd+shift+alt+e",
+        "when": "editorHasSelection"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "codelens.gettingStarted",
+        "title": "Get started with CodeLens",
+        "description": "Local hybrid code search in five steps.",
+        "steps": [
+          {
+            "id": "python",
+            "title": "Check Python",
+            "description": "CodeLens runs a small local backend that needs Python 3.10 or newer.\n[Run Doctor](command:codelens.doctor)",
+            "media": {
+              "markdown": "extension/media/walkthrough/python.md"
+            },
+            "completionEvents": [
+              "onCommand:codelens.doctor"
+            ]
+          },
+          {
+            "id": "ollama",
+            "title": "Optional: semantic search with Ollama",
+            "description": "Keyword search works out of the box. For search by meaning, install Ollama and pull the embedding model.\n[Get Ollama](https://ollama.com)",
+            "media": {
+              "markdown": "extension/media/walkthrough/ollama.md"
+            }
+          },
+          {
+            "id": "index",
+            "title": "Index the workspace",
+            "description": "Builds a local index of your code. Everything stays on this machine.\n[Index Workspace](command:codelens.indexWorkspace)",
+            "media": {
+              "markdown": "extension/media/walkthrough/index.md"
+            },
+            "completionEvents": [
+              "onCommand:codelens.indexWorkspace"
+            ]
+          },
+          {
+            "id": "search",
+            "title": "Search",
+            "description": "Describe what the code does, or type a name.\n[Open Search](command:codelens.search)",
+            "media": {
+              "markdown": "extension/media/walkthrough/search.md"
+            },
+            "completionEvents": [
+              "onCommand:codelens.search"
+            ]
+          },
+          {
+            "id": "filters",
+            "title": "Narrow with filters",
+            "description": "`in:src -in:tests lang:py kind:function`",
+            "media": {
+              "markdown": "extension/media/walkthrough/filters.md"
+            }
+          },
+          {
+            "id": "explain",
+            "title": "Explain code",
+            "description": "Select code, right-click, Explain Selection.\n[Explain Selection](command:codelens.explainSelection)",
+            "media": {
+              "markdown": "extension/media/walkthrough/explain.md"
+            },
+            "completionEvents": [
+              "onCommand:codelens.explainSelection"
+            ]
+          }
+        ]
+      }
+    ]
   },
   "scripts": {
     "build": "tsc -p ./",
@@ -115,18 +364,44 @@
     "vscode:prepublish": "npm run compile",
     "package": "vsce package",
     "test": "jest",
-    "test:watch": "jest --watch"
+    "test:watch": "jest --watch",
+    "vscode:uninstall": "node ./extension/scripts/uninstall.js",
+    "demo": "node demo/render/run-all.mjs",
+    "test:smoke": "node ./extension/test/smoke/run.js"
   },
   "devDependencies": {
     "@types/jest": "^29.5.14",
     "@types/node": "18.x",
     "@types/vscode": "^1.86.0",
+    "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^3.0.0",
     "jest": "^29.7.0",
+    "jest-environment-jsdom": "^29.7.0",
+    "playwright-core": "^1.65.2",
     "ts-jest": "^29.4.12",
     "typescript": "^5.3.3"
   },
   "dependencies": {
     "axios": "^1.6.8"
+  },
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#1e1e2e",
+    "theme": "dark"
+  },
+  "homepage": "https://adityasinghmann.github.io/codelens/",
+  "bugs": {
+    "url": "https://github.com/adityasinghmann/codelens/issues"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In an untrusted workspace CodeLens does not start its backend or index anything."
+    },
+    "virtualWorkspaces": false
   }
 }

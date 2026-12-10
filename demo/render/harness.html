@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html>
+<!--
+    A minimal VS Code-like window for rendering the demo.
+
+    The sidebar is the REAL extension/media/panel.html + panel.js, loaded into
+    an iframe exactly as a webview would load it (render.mjs injects them), and
+    driven with the same messages the extension host sends. The editor pane on
+    the right uses panel.js's own tokenizer. Every result, number and message
+    shown comes from demo/out/capture.json.
+-->
+<head>
+<meta charset="utf-8">
+<style>
+    :root { --frame-bg: #181818; --side-bg: #181818; --editor-bg: #1f1f1f; --fg: #cccccc; --muted: #9d9d9d;
+            --border: #2b2b2b; --accent: #0078d4; --line-hl: rgba(255, 210, 0, 0.13); --tab-bg: #1f1f1f; }
+    body.light { --frame-bg: #f8f8f8; --side-bg: #f8f8f8; --editor-bg: #ffffff; --fg: #3b3b3b; --muted: #6f6f6f;
+                 --border: #e5e5e5; --accent: #005fb8; --line-hl: rgba(255, 200, 0, 0.22); --tab-bg: #ffffff; }
+    html, body { margin: 0; height: 100%; background: var(--frame-bg); color: var(--fg);
+                 font-family: -apple-system, "Segoe UI", "Ubuntu", "Helvetica Neue", sans-serif; overflow: hidden; }
+    .window { display: grid; grid-template-columns: 52px 460px 1fr; grid-template-rows: 34px 1fr 24px; height: 100vh; }
+    .titlebar { grid-column: 1 / -1; display: flex; align-items: center; justify-content: center; font-size: 13px;
+                color: var(--muted); border-bottom: 1px solid var(--border); position: relative; }
+    .titlebar .dots { position: absolute; left: 14px; display: flex; gap: 8px; }
+    .titlebar .dots span { width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; }
+    .titlebar .dots span:nth-child(2) { background: #febc2e; } .titlebar .dots span:nth-child(3) { background: #28c840; }
+    .activity { border-right: 1px solid var(--border); display: flex; flex-direction: column; align-items: center; padding-top: 10px; gap: 18px; }
+    .activity img { width: 26px; height: 26px; opacity: .55; } .activity img.on { opacity: 1; }
+    .sidebar { border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+    .sidebar h2 { font-size: 11px; letter-spacing: .06em; font-weight: 600; margin: 0; padding: 10px 14px 6px; color: var(--muted); }
+    iframe { border: 0; width: 100%; flex: 1; }
+    .editor { display: flex; flex-direction: column; min-width: 0; background: var(--editor-bg); position: relative; }
+    .tabs { height: 35px; display: flex; border-bottom: 1px solid var(--border); background: var(--frame-bg); }
+    .tab { padding: 0 16px; display: flex; align-items: center; font-size: 13px; background: var(--tab-bg);
+           border-right: 1px solid var(--border); border-top: 1px solid var(--accent); }
+    .code { flex: 1; overflow: hidden; font-family: "JetBrains Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+            font-size: 15px; line-height: 22px; padding-top: 8px; }
+    .ln { display: flex; white-space: pre; }
+    .ln .no { width: 56px; text-align: right; padding-right: 22px; color: var(--muted); opacity: .7; flex: none; }
+    .ln.hl { background: var(--line-hl); }
+    .ln.sel .txt { background: rgba(38, 79, 120, .8); }
+    body.light .ln.sel .txt { background: #add6ff; }
+    .tok-kw { color: #569cd6; } .tok-str { color: #ce9178; } .tok-num { color: #b5cea8; } .tok-com { color: #6a9955; }
+    body.light .tok-kw { color: #0000ff; } body.light .tok-str { color: #a31515; } body.light .tok-num { color: #098658; } body.light .tok-com { color: #008000; }
+    .welcome { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); }
+    .welcome img { width: 120px; opacity: .9; margin-bottom: 18px; }
+    .status { grid-column: 1 / -1; background: var(--accent); color: #fff; font-size: 12px; display: flex; align-items: center; gap: 18px; padding: 0 12px; }
+    .caption { position: absolute; left: 50%; bottom: 48px; transform: translateX(-50%); background: rgba(10, 10, 14, .86);
+               color: #fff; padding: 14px 26px; border-radius: 12px; font-size: 26px; max-width: 80%; text-align: center;
+               box-shadow: 0 8px 30px rgba(0, 0, 0, .35); }
+    .caption small { display: block; font-size: 16px; opacity: .75; margin-top: 6px; }
+    .explainpane { position: absolute; right: 24px; top: 70px; width: 520px; background: var(--frame-bg); border: 1px solid var(--border);
+                   border-radius: 8px; padding: 16px 18px; font-size: 15px; line-height: 1.5; box-shadow: 0 8px 30px rgba(0,0,0,.25); }
+    .explainpane h3 { margin: 0 0 8px; font-size: 14px; color: var(--muted); font-weight: 600; }
+    .explainpane.error { border-color: #be1100; }
+    .card { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+            background: radial-gradient(circle at 30% 20%, #26284a, #0d0e18); color: #e6e9ff; z-index: 10; text-align: center; }
+    .card img { width: 150px; margin-bottom: 26px; }
+    .card h1 { font-size: 64px; margin: 0; letter-spacing: -.02em; }
+    .card p { font-size: 28px; opacity: .85; margin: 14px 0 0; max-width: 1300px; }
+    .card .facts { margin-top: 36px; font-size: 22px; opacity: .7; }
+    .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="window">
+    <div class="titlebar"><div class="dots"><span></span><span></span><span></span></div><span id="title">acme-orders — Visual Studio Code</span></div>
+    <div class="activity">
+        <img src="../../media/codelens-icon.svg" class="on" alt="">
+    </div>
+    <div class="sidebar"><h2>CODELENS: SEARCH</h2><iframe id="panel" title="CodeLens"></iframe></div>
+    <div class="editor">
+        <div class="tabs"><div class="tab" id="tab">Welcome</div></div>
+        <div class="code" id="code"></div>
+        <div class="welcome" id="welcome"><img src="../../media/icon.svg" alt=""><div>acme-orders</div></div>
+        <div class="explainpane hidden" id="explain"><h3 id="explainTitle"></h3><div id="explainText"></div></div>
+        <div class="caption hidden" id="caption"></div>
+    </div>
+    <div class="status"><span id="statusLeft"></span><span id="statusRight" style="margin-left:auto"></span></div>
+</div>
+<div class="card hidden" id="card"><img src="../../media/icon.svg" alt=""><h1 id="cardTitle"></h1><p id="cardText"></p><div class="facts" id="cardFacts"></div></div>
+
+<script>
+// Theme variables a VS Code webview receives, for Dark Modern and Light Modern.
+const THEMES = {
+    dark: {
+        '--vscode-font-family': '-apple-system, "Segoe UI", Ubuntu, sans-serif', '--vscode-font-size': '14px',
+        '--vscode-foreground': '#cccccc', '--vscode-sideBar-background': '#181818',
+        '--vscode-descriptionForeground': '#9d9d9d', '--vscode-panel-border': '#2b2b2b',
+        '--vscode-textLink-foreground': '#4daafc', '--vscode-input-foreground': '#cccccc',
+        '--vscode-input-background': '#313131', '--vscode-input-border': '#3c3c3c', '--vscode-focusBorder': '#0078d4',
+        '--vscode-dropdown-background': '#313131', '--vscode-dropdown-foreground': '#cccccc', '--vscode-dropdown-border': '#3c3c3c',
+        '--vscode-badge-background': '#616161', '--vscode-badge-foreground': '#f8f8f8',
+        '--vscode-inputValidation-warningBackground': '#352a05', '--vscode-inputValidation-warningBorder': '#b89500',
+        '--vscode-inputValidation-errorBackground': '#5a1d1d', '--vscode-inputValidation-errorBorder': '#be1100',
+        '--vscode-progressBar-background': '#0078d4', '--vscode-editor-background': '#1f1f1f',
+        '--vscode-editor-font-family': '"DejaVu Sans Mono", Menlo, Consolas, monospace', '--vscode-editor-font-size': '13px',
+        '--vscode-editor-findMatchHighlightBackground': 'rgba(234, 92, 0, 0.33)',
+        '--vscode-debugTokenExpression-name': '#569cd6', '--vscode-debugTokenExpression-string': '#ce9178',
+        '--vscode-debugTokenExpression-number': '#b5cea8', '--vscode-charts-blue': '#3794ff',
+        '--vscode-button-secondaryBackground': '#313131', '--vscode-button-secondaryForeground': '#cccccc',
+    },
+    light: {
+        '--vscode-font-family': '-apple-system, "Segoe UI", Ubuntu, sans-serif', '--vscode-font-size': '14px',
+        '--vscode-foreground': '#3b3b3b', '--vscode-sideBar-background': '#f8f8f8',
+        '--vscode-descriptionForeground': '#6f6f6f', '--vscode-panel-border': '#e5e5e5',
+        '--vscode-textLink-foreground': '#005fb8', '--vscode-input-foreground': '#3b3b3b',
+        '--vscode-input-background': '#ffffff', '--vscode-input-border': '#cecece', '--vscode-focusBorder': '#005fb8',
+        '--vscode-dropdown-background': '#ffffff', '--vscode-dropdown-foreground': '#3b3b3b', '--vscode-dropdown-border': '#cecece',
+        '--vscode-badge-background': '#cccccc', '--vscode-badge-foreground': '#3b3b3b',
+        '--vscode-inputValidation-warningBackground': '#f6f5d2', '--vscode-inputValidation-warningBorder': '#b89500',
+        '--vscode-inputValidation-errorBackground': '#f2dede', '--vscode-inputValidation-errorBorder': '#be1100',
+        '--vscode-progressBar-background': '#005fb8', '--vscode-editor-background': '#ffffff',
+        '--vscode-editor-font-family': '"DejaVu Sans Mono", Menlo, Consolas, monospace', '--vscode-editor-font-size': '13px',
+        '--vscode-editor-findMatchHighlightBackground': 'rgba(234, 92, 0, 0.25)',
+        '--vscode-debugTokenExpression-name': '#0000ff', '--vscode-debugTokenExpression-string': '#a31515',
+        '--vscode-debugTokenExpression-number': '#098658', '--vscode-charts-blue': '#005fb8',
+        '--vscode-button-secondaryBackground': '#e5e5e5', '--vscode-button-secondaryForeground': '#3b3b3b',
+    },
+};
+
+window.demo = {
+    posted: [],
+    async init(panelHtml, panelJs, theme, sidebarWidth) {
+        document.body.classList.toggle('light', theme === 'light');
+        if (sidebarWidth) {
+            document.querySelector('.window').style.gridTemplateColumns = `52px ${sidebarWidth}px 1fr`;
+        }
+        const vars = Object.entries(THEMES[theme]).map(([k, v]) => `${k}: ${v};`).join(' ');
+        const nonce = 'demo';
+        const stub = `<script nonce="${nonce}">
+            window.acquireVsCodeApi = () => ({ postMessage: (m) => parent.demo.posted.push(m),
+                getState: () => undefined, setState: () => undefined });
+        <\/script><style nonce="${nonce}">:root { ${vars} }</style>`;
+        // Replacer functions, not strings: panel.js contains `$&` and `$'`,
+        // which String.replace would expand as substitution patterns.
+        const html = panelHtml
+            .replace(/{{nonce}}/g, () => nonce).replace(/{{cspSource}}/g, () => "'self'")
+            .replace('</head>', () => stub + '</head>')
+            .replace(/<script nonce="demo" src="{{panelScript}}"><\/script>/,
+                     () => `<script nonce="${nonce}">${panelJs}<\/script>`);
+        const frame = document.getElementById('panel');
+        await new Promise((resolve) => { frame.onload = resolve; frame.srcdoc = html; });
+        // panel.js is also loaded in this page, for the editor's tokenizer.
+        const s = document.createElement('script');
+        s.textContent = panelJs;
+        document.head.appendChild(s);
+    },
+    panel() { return document.getElementById('panel').contentWindow; },
+    send(msg) { this.panel().postMessage(msg, '*'); },
+    type(text) {
+        const box = this.panel().document.getElementById('search');
+        box.value = text;
+    },
+    caption(text, small) {
+        const c = document.getElementById('caption');
+        if (!text) { c.classList.add('hidden'); return; }
+        c.textContent = text;
+        if (small) { const s = document.createElement('small'); s.textContent = small; c.appendChild(s); }
+        c.classList.remove('hidden');
+    },
+    status(left, right) {
+        document.getElementById('statusLeft').textContent = left || '';
+        document.getElementById('statusRight').textContent = right || '';
+    },
+    openFile(name, text, startLine, endLine, selected) {
+        document.getElementById('welcome').classList.add('hidden');
+        document.getElementById('tab').textContent = name;
+        const box = document.getElementById('code');
+        box.replaceChildren();
+        const lines = text.split('\n');
+        const first = Math.max(0, startLine - 6);
+        lines.slice(first, first + 36).forEach((line, i) => {
+            const no = first + i + 1;
+            const row = document.createElement('div');
+            row.className = 'ln' + (no >= startLine && no <= endLine ? ' hl' : '') + (selected && no >= startLine && no <= endLine ? ' sel' : '');
+            const n = document.createElement('span'); n.className = 'no'; n.textContent = String(no);
+            const t = document.createElement('span'); t.className = 'txt';
+            const lang = name.endsWith('.py') ? 'python' : name.endsWith('.go') ? 'go' : 'typescript';
+            for (const tok of window.CodeLensPanel.tokenize(line || ' ', lang)) {
+                const span = document.createElement('span');
+                if (tok.type !== 'plain') { span.className = 'tok-' + tok.type; }
+                span.textContent = tok.text;
+                t.appendChild(span);
+            }
+            row.append(n, t);
+            box.appendChild(row);
+        });
+    },
+    explain(title, text, isError) {
+        const p = document.getElementById('explain');
+        if (!title) { p.classList.add('hidden'); return; }
+        document.getElementById('explainTitle').textContent = title;
+        document.getElementById('explainText').textContent = text;
+        p.classList.toggle('error', !!isError);
+        p.classList.remove('hidden');
+    },
+    card(title, text, facts) {
+        const c = document.getElementById('card');
+        if (!title) { c.classList.add('hidden'); return; }
+        document.getElementById('cardTitle').textContent = title;
+        document.getElementById('cardText').textContent = text || '';
+        document.getElementById('cardFacts').textContent = facts || '';
+        c.classList.remove('hidden');
+    },
+};
+</script>
+</body>
+</html>

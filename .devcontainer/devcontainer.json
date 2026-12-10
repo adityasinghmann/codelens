@@ -1,0 +1,27 @@
+{
+  // Open in GitHub Codespaces (or "Dev Containers: Reopen in Container"):
+  // builds the backend and the extension, installs the packaged .vsix and
+  // opens the demo repository. There is no Ollama in the container, so the
+  // demo runs in keyword-only mode - which is exactly what a first-time user
+  // without Ollama sees. Add a model later with `ollama pull nomic-embed-text`
+  // on a machine that has it.
+  "name": "CodeLens demo",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": { "version": "20" }
+  },
+  "postCreateCommand": "bash .devcontainer/setup.sh",
+  "postAttachCommand": "code --install-extension codelens.vsix --force && code demo/sample-repo",
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "codelens.autoIndex": "always",
+        "codelens.pythonPath": "/usr/local/bin/python"
+      }
+    },
+    "codespaces": {
+      "openFiles": ["demo/queries.md"]
+    }
+  },
+  "hostRequirements": { "cpus": 2, "memory": "4gb" }
+}

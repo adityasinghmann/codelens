@@ -1,0 +1,8 @@
+{
+  "name": "codelens-smoke-runner",
+  "publisher": "codelens-test",
+  "version": "0.0.0",
+  "private": true,
+  "engines": { "vscode": "^1.86.0" },
+  "main": "./noop.js"
+}

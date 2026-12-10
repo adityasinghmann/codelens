@@ -12,6 +12,7 @@ import hashlib
 import asyncio
 import logging
 import threading
+import weakref
 from typing import List, Generator, Dict, Any, NamedTuple, Optional
 
 from watchdog.events import FileSystemEventHandler
@@ -24,16 +25,16 @@ from backend.db_client import (
     normalize_rel_path,
 )
 from backend.config import Settings
-from backend.tree_sitter_parser import LANGUAGES, extract_chunks, _sliding_window
+from backend.tree_sitter_parser import LANGUAGES, extract_chunks, chunk_text_file
 from backend.vector_store import VectorStore
+from backend.file_filter import FileFilter, IGNORE_DIRS, SUPPORTED_EXTENSIONS, IGNORE_FILES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-IGNORE_DIRS = {"node_modules", ".git", "vendor", "dist", "__pycache__", "build",
-               ".venv", "venv", ".vectorai_db", ".codelens_index", "out"}
-
-SUPPORTED_EXTENSIONS = set(LANGUAGES.keys()) | {".md", ".txt", ".toml", ".yaml", ".yml"}
+# IGNORE_DIRS and SUPPORTED_EXTENSIONS now live in backend/file_filter.py and
+# are re-exported here for existing imports.
+__all__ = ["Indexer", "chunk_file", "IGNORE_DIRS", "SUPPORTED_EXTENSIONS"]
 
 
 class EmbeddingDimensionMismatch(RuntimeError):
@@ -79,7 +80,7 @@ def chunk_file(file_path: str, repo_root: str, repo_id: str) -> ParsedFile:
     if ext in LANGUAGES:
         raw_chunks = extract_chunks(rel_path, content)
     else:
-        raw_chunks = _sliding_window(rel_path, content, "unknown")
+        raw_chunks = chunk_text_file(rel_path, content)
 
     for chunk in raw_chunks:
         chunk["content_hash"] = md5_hash(chunk["chunk_text"])
@@ -100,15 +101,45 @@ class Indexer:
         self.repo_id = self.db.ensure_repository(repo_path)
         self.observer: Optional[Observer] = None
         self.worker: Optional["_IndexWorker"] = None
-        self.ollama_client = AsyncClient(host=Settings.OLLAMA_HOST)
+        self.filter = FileFilter(repo_path)
+        #: Why files were left out of the last walk, e.g. {"gitignored": 12}.
+        self.last_skipped: Dict[str, int] = {}
+        # One Ollama client per event loop. A single client created here was
+        # used first from the API worker's loop and then, once this indexer
+        # became the live watcher, from the watcher's loop. httpx's async
+        # transport is bound to the loop that first used it, so every embed
+        # from the watcher failed with "Event loop is closed" and the edited
+        # file silently lost its vectors.
+        # Keyed weakly by the loop object itself, not id(loop): ids are reused
+        # once a loop is collected, which would hand a new loop the client of
+        # a dead one - the exact bug this replaces.
+        self._clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, AsyncClient]" = \
+            weakref.WeakKeyDictionary()
+        self._clients_lock = threading.Lock()
+        #: When False no embedding is attempted at all: chunks are stored for
+        #: keyword search only. Set from an Ollama probe at the start of a run,
+        #: so an offline machine does not wait out one timeout per chunk.
+        self.embedding_enabled = True
+        #: Why the watcher is not running, if it failed to start.
+        self.watch_error: Optional[str] = None
+
+    @property
+    def ollama_client(self) -> AsyncClient:
+        """The Ollama client for the event loop that is running right now."""
+        loop = asyncio.get_running_loop()
+        with self._clients_lock:
+            client = self._clients.get(loop)
+            if client is None:
+                client = AsyncClient(host=Settings.OLLAMA_HOST)
+                self._clients[loop] = client
+        return client
 
     def walk_repo(self) -> Generator[str, None, None]:
-        for root, dirs, files in os.walk(self.repo_path):
-            dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
-            for file in files:
-                ext = os.path.splitext(file)[1].lower()
-                if ext in SUPPORTED_EXTENSIONS:
-                    yield os.path.join(root, file)
+        files, skipped = self.filter.walk()
+        self.last_skipped = skipped
+        if skipped:
+            logger.info("Skipped while walking %s: %s", self.repo_path, skipped)
+        yield from files
 
     async def _embed_text(self, text: str) -> Optional[List[float]]:
         """
@@ -204,16 +235,23 @@ class Indexer:
 
         This is a real diff, not a delete-and-re-embed. For each chunk_id:
 
-          in both, content_hash equal  -> keep the embedding, update lines only
-          in both, content_hash differs-> re-embed, update in place
-          new chunk_id                 -> embed and insert
-          stored but no longer present -> delete
+          in both, hash equal, has vector  -> keep everything, update lines only
+          in both, hash equal, no vector   -> embed it now (backfill), if we can
+          in both, content_hash differs    -> re-embed, update in place
+          new chunk_id                     -> embed and insert
+          stored but no longer present     -> delete
 
-        Embedding is the expensive step (a network round-trip per chunk), so
-        the whole point is that an unchanged chunk is never re-embedded, even
-        when the edit moved it.
+        A chunk whose embedding fails - or is not attempted because Ollama is
+        unavailable - is still STORED, without a vector, so keyword search
+        finds it immediately. It is never stored with a zero vector. Because it
+        has no vector, the next pass with embedding available picks it up via
+        the backfill row above.
 
-        Returns counts of {stored, skipped, deleted, failed}.
+        Returns counts of {stored, skipped, deleted, failed}:
+          stored   chunks written or given a vector this pass
+          skipped  chunks untouched because nothing about them changed
+          deleted  chunks removed because their symbol disappeared
+          failed   chunks left without a vector after this pass
         """
         file_id = self.db.upsert_file(
             self.repo_id, parsed.rel_path, parsed.content_hash, parsed.language
@@ -222,26 +260,28 @@ class Indexer:
         stored_chunks = self.db.get_chunks_for_file(file_id)
         current = {c["chunk_id"]: c for c in parsed.chunks}
 
-        to_embed: List[Dict[str, Any]] = []
+        changed: List[Dict[str, Any]] = []     # new or edited: row must be written
+        backfill: List[Dict[str, Any]] = []    # unchanged text, missing its vector
         line_updates: List[Dict[str, Any]] = []
         skipped = 0
 
         for chunk_id, chunk in current.items():
             existing = stored_chunks.get(chunk_id)
-            if existing is None:
-                to_embed.append(chunk)
-            elif existing["content_hash"] != chunk["content_hash"]:
-                to_embed.append(chunk)
-            else:
-                # Unchanged: keep the vector, but the symbol may have moved.
+            if existing is None or existing["content_hash"] != chunk["content_hash"]:
+                changed.append(chunk)
+                continue
+            if (existing["start_line"] != chunk.get("start_line")
+                    or existing["end_line"] != chunk.get("end_line")):
+                # Unchanged text, but the symbol moved: lines only.
+                line_updates.append({
+                    "chunk_id": chunk_id,
+                    "start_line": chunk.get("start_line", 0),
+                    "end_line": chunk.get("end_line", 0),
+                })
+            if existing.get("has_embedding", True):
                 skipped += 1
-                if (existing["start_line"] != chunk.get("start_line")
-                        or existing["end_line"] != chunk.get("end_line")):
-                    line_updates.append({
-                        "chunk_id": chunk_id,
-                        "start_line": chunk.get("start_line", 0),
-                        "end_line": chunk.get("end_line", 0),
-                    })
+            else:
+                backfill.append(chunk)
 
         removed = [cid for cid in stored_chunks if cid not in current]
 
@@ -250,32 +290,37 @@ class Indexer:
         if line_updates:
             self.db.update_chunk_lines(line_updates)
 
-        stored = failed = 0
-        if to_embed:
-            keep_chunks: List[Dict[str, Any]] = []
-            keep_vectors: List[List[float]] = []
-
+        vectors: List[Optional[List[float]]] = []
+        to_embed = changed + backfill
+        if to_embed and self.embedding_enabled:
             vectors = await self._embed_many([c["chunk_text"] for c in to_embed])
+        else:
+            vectors = [None] * len(to_embed)
 
-            for chunk, vector in zip(to_embed, vectors):
-                if vector is None:
-                    # Dropped, never written. It will be retried on the next
-                    # index because no row exists to make it look current.
-                    failed += 1
-                    continue
+        for vector in vectors:
+            if vector is not None:
                 self._check_dimension(vector)
-                keep_chunks.append(chunk)
-                keep_vectors.append(vector)
 
-            if keep_chunks:
-                self.db.upsert_chunks(self.repo_id, file_id, keep_chunks, keep_vectors)
-            stored = len(keep_chunks)
+        changed_vectors = vectors[:len(changed)]
+        backfill_vectors = vectors[len(changed):]
 
-            if failed:
-                logger.warning(
-                    "%d chunk(s) in %s could not be embedded and were not stored",
-                    failed, parsed.rel_path,
-                )
+        if changed:
+            # Written whether or not embedding succeeded: the text is what
+            # keyword search needs, and a missing vector is retried later.
+            self.db.upsert_chunks(self.repo_id, file_id, changed, changed_vectors)
+        filled = [(c["chunk_id"], v) for c, v in zip(backfill, backfill_vectors) if v is not None]
+        if filled:
+            self.db.set_embeddings(filled)
+
+        failed = sum(1 for v in vectors if v is None)
+        stored = len(changed) + len(filled)
+
+        if failed and self.embedding_enabled:
+            logger.warning(
+                "%d chunk(s) in %s could not be embedded; stored for keyword search "
+                "and will be embedded on the next pass",
+                failed, parsed.rel_path,
+            )
 
         return {"stored": stored, "skipped": skipped, "deleted": len(removed), "failed": failed}
 
@@ -300,16 +345,44 @@ class Indexer:
         self.db.delete_file(self.repo_id, rel)
         logger.info("Removed <%s> from repo %s", rel, self.repo_id[:8])
 
-    def start_watchdog(self, debounce_seconds: float = 0.5):
-        if self.observer is not None:
-            return
-        self.worker = _IndexWorker(self, debounce_seconds=debounce_seconds)
-        self.worker.start()
-        handler = RepoEventHandler(self, self.worker)
-        self.observer = Observer()
-        self.observer.schedule(handler, self.repo_path, recursive=True)
-        self.observer.start()
-        logger.info(f"Watchdog watching: {self.repo_path}")
+    @property
+    def watching(self) -> bool:
+        """True only while an observer is actually running."""
+        return self.observer is not None and self.observer.is_alive()
+
+    def start_watchdog(self, debounce_seconds: float = 0.5) -> bool:
+        """
+        Start watching the repository. Returns whether watching started.
+
+        A watcher that cannot start - inotify watch limit reached, a network
+        drive that does not support notifications, permissions - must not fail
+        the index it follows, and must not leave a half-built observer behind
+        that /status would report as "watching".
+        """
+        if self.watching:
+            return True
+        worker = _IndexWorker(self, debounce_seconds=debounce_seconds)
+        observer = Observer()
+        try:
+            worker.start()
+            observer.schedule(RepoEventHandler(self, worker), self.repo_path, recursive=True)
+            observer.start()
+        except Exception as e:
+            logger.warning("File watcher could not start for %s: %s. The index is "
+                           "complete but will not update on save until the next index.",
+                           self.repo_path, e)
+            try:
+                worker.stop()
+            except Exception:
+                pass
+            self.observer = None
+            self.worker = None
+            self.watch_error = str(e) or type(e).__name__
+            return False
+        self.worker, self.observer = worker, observer
+        self.watch_error = None
+        logger.info("Watchdog watching: %s", self.repo_path)
+        return True
 
     def stop_watchdog(self):
         if self.observer is not None:
@@ -403,8 +476,12 @@ class _IndexWorker:
         try:
             if action == "remove":
                 self.indexer.remove_file(path)
-            else:
+            elif self.indexer.filter.should_index(path):
                 await self.indexer.reindex_file_async(path)
+            else:
+                # The file grew past the size cap, became minified, or was
+                # gitignored since it was indexed: it must leave the index.
+                self.indexer.remove_file(path)
         except Exception as e:
             logger.error("Watcher %s failed for %s: %s", action, path, e)
 
@@ -442,11 +519,15 @@ class RepoEventHandler(FileSystemEventHandler):
         self.worker = worker
 
     def _is_indexable(self, src_path: str) -> bool:
-        ext = os.path.splitext(src_path)[1].lower()
-        if ext not in LANGUAGES:
-            return False
-        parts = os.path.normpath(src_path).split(os.sep)
-        return not any(ign in parts for ign in IGNORE_DIRS)
+        """Same predicate as the full walk, path-only so it works for deletes."""
+        return self.indexer.filter.check_path(src_path) is None
+
+    def _ignore_file_changed(self, path: str) -> bool:
+        """An edited .gitignore changes what is indexable; drop the cache."""
+        if os.path.basename(path) in IGNORE_FILES:
+            self.indexer.filter.invalidate()
+            return True
+        return False
 
     def _in_repo(self, path: str) -> bool:
         """Guard against events for paths outside this indexer's repository."""
@@ -457,6 +538,8 @@ class RepoEventHandler(FileSystemEventHandler):
             return False
 
     def on_created(self, event):
+        if not event.is_directory and self._ignore_file_changed(event.src_path):
+            return
         if event.is_directory or not self._is_indexable(event.src_path):
             return
         if self._in_repo(event.src_path):
@@ -464,6 +547,8 @@ class RepoEventHandler(FileSystemEventHandler):
             self.worker.submit("index", event.src_path)
 
     def on_modified(self, event):
+        if not event.is_directory and self._ignore_file_changed(event.src_path):
+            return
         if event.is_directory or not self._is_indexable(event.src_path):
             return
         if self._in_repo(event.src_path):

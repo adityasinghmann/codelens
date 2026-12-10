@@ -343,3 +343,39 @@ def test_stored_root_path_keeps_the_users_casing(store, tmp_path):
     assert "RepoName" in stored
     # Identity is still case-insensitive on platforms where that matters.
     assert repo_id_for(str(root).lower()) == repo_id_for(str(root).upper()) or os.name != "nt"
+
+
+def test_every_connection_the_store_opens_is_closed(store, tmp_path, monkeypatch):
+    """
+    `with sqlite3.connect() as c` commits but never closes. Leaked handles
+    lock the index file on Windows (temp indexes and Clear All Data could
+    not be deleted), so every read and write must close its connection.
+    """
+    import sqlite3 as _sqlite3
+
+    opened = []
+    original = store._conn
+
+    def tracking():
+        conn = original()
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(store, "_conn", tracking)
+
+    repo_id = store.ensure_repository(str(tmp_path))
+    file_id = store.upsert_file(repo_id, "a.py", "h", "python")
+    chunk = make_chunk(repo_id, "a.py", "alpha", "def alpha(): pass")
+    store.upsert_chunks(repo_id, file_id, [chunk], [fake_vector("x")])
+    store.search(fake_vector("x"), repo_id, top_k=3)
+    store.keyword_search('"alpha"', repo_id, 5)
+    store.exact_symbols("alpha", repo_id, 5)
+    store.get_chunks([chunk["chunk_id"]])
+    store.count(repo_id)
+    store.list_repositories()
+    store.delete_file(repo_id, "a.py")
+
+    assert len(opened) >= 10
+    for conn in opened:
+        with pytest.raises(_sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")  # closed connections refuse to execute

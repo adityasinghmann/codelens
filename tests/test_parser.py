@@ -155,14 +155,16 @@ def test_malformed_source_falls_back_instead_of_raising():
 
 
 def test_unsupported_extension_falls_back_to_sliding_window():
-    chunks = extract_chunks("notes.md", "# Title\n\nSome prose.\n")
+    # Non-grammar files get a real language label, never "unknown", so they
+    # can be filtered with lang:.
+    chunks = extract_chunks("notes.txt", "Title\n\nSome prose.\n")
     assert chunks
     assert chunks[0]["symbol_type"] == "window"
-    assert chunks[0]["language"] == "unknown"
+    assert chunks[0]["language"] == "text"
 
 
 def test_sliding_window_carries_the_same_metadata_shape():
-    chunk = extract_chunks("notes.md", "# Title\n\nSome prose.\n")[0]
+    chunk = extract_chunks("notes.txt", "Title\n\nSome prose.\n")[0]
     for key in ("file_path", "start_line", "end_line", "symbol_name",
                 "qualified_name", "symbol_type", "parent_symbol",
                 "language", "chunk_text"):

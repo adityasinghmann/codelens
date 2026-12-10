@@ -74,7 +74,13 @@ export const Uri = {
     }),
 };
 
-export const env = { openExternal: () => Promise.resolve(true) };
+export const env = {
+    openExternal: () => Promise.resolve(true),
+    clipboard: { writeText: () => Promise.resolve() },
+    remoteName: undefined as string | undefined,
+};
+
+export class ThemeColor { constructor(public id: string) {} }
 
 export const commands = {
     registerCommand: () => ({ dispose: () => undefined }),
