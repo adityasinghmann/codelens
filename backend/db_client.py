@@ -270,6 +270,18 @@ class LocalVectorStore:
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
+    def _read(self):
+        """
+        A connection for reads that is CLOSED when the block ends.
+
+        `with sqlite3.connect(...) as conn` only commits; it never closes. Read
+        paths used that form, so every query left a connection open until the
+        garbage collector found it. On Windows an open handle locks the file,
+        which surfaced as index directories that could not be deleted (Clear
+        All Data, temp indexes in tests). Every read now closes explicitly.
+        """
+        return _ReadCtx(self._conn())
+
     def _write(self):
         """
         A connection with the write transaction already begun.
@@ -302,7 +314,7 @@ class LocalVectorStore:
         database in place. The index is a rebuildable cache, so a version
         mismatch drops and recreates it and tells the user to re-index.
         """
-        with self._conn() as conn:
+        with self._read() as conn:
             found = conn.execute("PRAGMA user_version").fetchone()[0]
 
             has_tables = conn.execute(
@@ -432,7 +444,7 @@ class LocalVectorStore:
         FTS5's own 'integrity-check' command, which for an external-content
         table verifies the index against the content rows.
         """
-        with self._conn() as conn:
+        with self._read() as conn:
             conn.execute("INSERT INTO chunks_fts(chunks_fts, rank) VALUES ('integrity-check', 1)")
 
     # -- repositories ------------------------------------------------------
@@ -453,7 +465,7 @@ class LocalVectorStore:
         return repo_id
 
     def get_repository(self, repo_id: str) -> Optional[Dict[str, Any]]:
-        with self._conn() as conn:
+        with self._read() as conn:
             row = conn.execute(
                 "SELECT repo_id, root_path, created_at, updated_at FROM repositories WHERE repo_id = ?",
                 (repo_id,),
@@ -463,7 +475,7 @@ class LocalVectorStore:
         return {"repo_id": row[0], "root_path": row[1], "created_at": row[2], "updated_at": row[3]}
 
     def list_repositories(self) -> List[Dict[str, Any]]:
-        with self._conn() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 "SELECT repo_id, root_path, created_at, updated_at FROM repositories ORDER BY updated_at DESC"
             ).fetchall()
@@ -515,7 +527,7 @@ class LocalVectorStore:
 
     def get_file(self, repo_id: str, rel_path: str) -> Optional[Dict[str, Any]]:
         rel = normalize_rel_path(rel_path)
-        with self._conn() as conn:
+        with self._read() as conn:
             row = conn.execute(
                 "SELECT file_id, path, content_hash, language, indexed_at "
                 "FROM files WHERE repo_id = ? AND path = ?",
@@ -527,7 +539,7 @@ class LocalVectorStore:
                 "language": row[3], "indexed_at": row[4]}
 
     def list_files(self, repo_id: str) -> List[Dict[str, Any]]:
-        with self._conn() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 "SELECT file_id, path, content_hash, language, indexed_at FROM files WHERE repo_id = ?",
                 (repo_id,),
@@ -553,7 +565,7 @@ class LocalVectorStore:
         Used by the incremental diff, so it returns content_hash, line numbers
         and whether a vector exists - but deliberately not the vectors.
         """
-        with self._conn() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 "SELECT chunk_id, content_hash, start_line, end_line, symbol_name, "
                 "       qualified_name, symbol_type, embedding IS NOT NULL "
@@ -681,7 +693,7 @@ class LocalVectorStore:
             )
 
     def get_index_metadata(self, repo_id: str) -> Optional[Dict[str, Any]]:
-        with self._conn() as conn:
+        with self._read() as conn:
             row = conn.execute(
                 "SELECT embedding_model, embedding_dimension, schema_version, status, updated_at "
                 "FROM index_metadata WHERE repo_id = ?",
@@ -745,7 +757,7 @@ class LocalVectorStore:
         if query_vec is None or k <= 0:
             return []
         clause, params = filter_sql(filters)
-        with self._conn() as conn:
+        with self._read() as conn:
             ids, scores = self._cosine(conn, query_vec, f"c.repo_id = ? AND {clause}",
                                        [repo_id, *params])
         if not ids:
@@ -764,7 +776,7 @@ class LocalVectorStore:
         if query_vec is None or not chunk_ids:
             return {}
         placeholders = ",".join("?" * len(chunk_ids))
-        with self._conn() as conn:
+        with self._read() as conn:
             ids, scores = self._cosine(conn, query_vec, f"c.chunk_id IN ({placeholders})",
                                        list(chunk_ids))
         return {cid: float(score) for cid, score in zip(ids, scores)}
@@ -800,7 +812,7 @@ class LocalVectorStore:
             return []
         clause, params = filter_sql(filters)
         weights = ", ".join(str(w) for w in BM25_WEIGHTS)
-        with self._conn() as conn:
+        with self._read() as conn:
             try:
                 rows = conn.execute(
                     f"SELECT c.chunk_id, bm25(chunks_fts, {weights}) AS rank "
@@ -827,7 +839,7 @@ class LocalVectorStore:
         else:
             cond = "c.symbol_key = ?"
             cond_params = [key]
-        with self._conn() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 f"SELECT c.chunk_id FROM chunks c WHERE c.repo_id = ? AND {cond} AND {clause} "
                 f"ORDER BY c.file_path, c.start_line LIMIT ?",
@@ -838,7 +850,7 @@ class LocalVectorStore:
     def list_chunks(self, repo_id: str, k: int,
                     filters: Optional[SearchFilters] = None) -> List[str]:
         clause, params = filter_sql(filters)
-        with self._conn() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 f"SELECT c.chunk_id FROM chunks c WHERE c.repo_id = ? AND {clause} "
                 f"ORDER BY c.file_path, c.start_line LIMIT ?",
@@ -851,7 +863,7 @@ class LocalVectorStore:
             return {}
         out: Dict[str, Dict[str, Any]] = {}
         ids = list(dict.fromkeys(chunk_ids))
-        with self._conn() as conn:
+        with self._read() as conn:
             # SQLite caps bound parameters; batch to stay well under it.
             for start in range(0, len(ids), 500):
                 batch = ids[start:start + 500]
@@ -869,14 +881,14 @@ class LocalVectorStore:
         return out
 
     def has_embeddings(self, repo_id: str) -> bool:
-        with self._conn() as conn:
+        with self._read() as conn:
             return conn.execute(
                 "SELECT 1 FROM chunks WHERE repo_id = ? AND embedding IS NOT NULL LIMIT 1",
                 (repo_id,),
             ).fetchone() is not None
 
     def count_embedded(self, repo_id: Optional[str] = None) -> int:
-        with self._conn() as conn:
+        with self._read() as conn:
             if repo_id:
                 return conn.execute(
                     "SELECT COUNT(*) FROM chunks WHERE repo_id = ? AND embedding IS NOT NULL",
@@ -886,7 +898,7 @@ class LocalVectorStore:
                 "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL").fetchone()[0]
 
     def symbol_names(self, repo_id: str, limit: int) -> List[Tuple[str, str, str, str]]:
-        with self._conn() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 "SELECT symbol_name, symbol_type, language, file_path FROM chunks "
                 "WHERE repo_id = ? LIMIT ?",
@@ -895,7 +907,7 @@ class LocalVectorStore:
         return [(r[0] or "", r[1] or "", r[2] or "", r[3] or "") for r in rows]
 
     def count(self, repo_id: Optional[str] = None) -> int:
-        with self._conn() as conn:
+        with self._read() as conn:
             if repo_id:
                 return conn.execute(
                     "SELECT COUNT(*) FROM chunks WHERE repo_id = ?", (repo_id,)
@@ -903,12 +915,30 @@ class LocalVectorStore:
             return conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
 
     def count_files(self, repo_id: Optional[str] = None) -> int:
-        with self._conn() as conn:
+        with self._read() as conn:
             if repo_id:
                 return conn.execute(
                     "SELECT COUNT(*) FROM files WHERE repo_id = ?", (repo_id,)
                 ).fetchone()[0]
             return conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+
+
+class _ReadCtx:
+    """Context manager: commit (for the schema setup), then always close."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self.conn
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        try:
+            if exc_type is None and self.conn.in_transaction:
+                self.conn.commit()
+        finally:
+            self.conn.close()
+        return False
 
 
 class _WriteTx:
@@ -996,7 +1026,7 @@ class SqliteVecStore(LocalVectorStore):
         if query_vec is None or k <= 0:
             return []
         clause, params = filter_sql(filters)
-        with self._conn() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 f"SELECT c.chunk_id, vec_distance_cosine(c.embedding, ?) AS d FROM chunks c "
                 f"WHERE c.repo_id = ? AND {clause} AND c.embedding IS NOT NULL "

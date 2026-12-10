@@ -68,15 +68,17 @@ sqlite-vec measured 9–15% faster than numpy across two runs, which is why
 ## Performance budgets
 
 `python -m scripts.perf_budget` fails CI when any of these is more than 20%
-(plus 5 ms / 5 MB) worse than `perf/budgets.json`:
+(plus 5 ms / 5 MB) worse than `perf/budgets.json`. The baseline was recorded
+on the runner that enforces it — GitHub Actions `ubuntu-latest` — which is
+slower than the development container the other numbers on this page came from:
 
-| metric | baseline |
-|---|---|
-| backend cold start (venv already built) | 470 ms |
-| backend memory, idle | 80 MB |
-| backend memory, peak while indexing 200 files | 102 MB |
-| re-index one edited file (200-file repo) | 1.9 ms |
-| hybrid query p95, 20k chunks | 92.6 ms |
+| metric | CI baseline | dev container |
+|---|---|---|
+| backend cold start (venv already built) | 723 ms | 470 ms |
+| backend memory, idle | 86 MB | 80 MB |
+| backend memory, peak while indexing 200 files | 108 MB | 102 MB |
+| re-index one edited file (200-file repo) | 1.9 ms | 1.9 ms |
+| hybrid query p95, 20k chunks | 193 ms | 93 ms |
 
 ## Crash safety
 

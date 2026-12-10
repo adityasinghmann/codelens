@@ -272,9 +272,11 @@ Recall@5 0.955 but trails keyword-only at Recall@1 (0.682 vs 0.773).
 | keyword top-40, FTS5 | 23.8 ms |
 | hybrid top-8, end to end | 79.6 ms |
 
-**Budgets** — `python -m scripts.perf_budget` (CI fails at +20%): backend cold
-start 470 ms, idle memory 80 MB, peak while indexing 200 files 102 MB,
-re-index of one edited file 1.9 ms, hybrid p95 at 20k chunks 92.6 ms.
+**Budgets** — `python -m scripts.perf_budget` (CI fails at +20%), baselines
+recorded on the GitHub Actions Ubuntu runner: backend cold start 723 ms, idle
+memory 86 MB, peak while indexing 200 files 108 MB, re-index of one edited file
+1.9 ms, hybrid p95 at 20k chunks 193 ms. (The 2-CPU development container
+measured 470 ms / 80 MB / 102 MB / 1.9 ms / 93 ms; the runner is slower.)
 
 Details: [docs/evaluation](https://adityasinghmann.github.io/codelens/evaluation/).
 
