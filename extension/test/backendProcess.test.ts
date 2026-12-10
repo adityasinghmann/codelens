@@ -29,9 +29,13 @@ jest.mock('../src/toolResolver', () => ({
 
 import axios from 'axios';
 import { spawn } from 'child_process';
-import { BackendController, BackendStatusEvent } from '../src/backendProcess';
+import { BackendController, BackendStatusEvent, RESTART_BACKOFF_MS } from '../src/backendProcess';
 import { ensureBackendEnv, BackendSetupError } from '../src/pythonEnv';
 import { recorded, resetRecorded } from './vscodeStub';
+import { EXPECTED_API_VERSION } from '../src/config';
+
+/** What a real, compatible CodeLens backend answers on /health. */
+const HEALTHY = { data: { service: 'codelens', version: '0.5.0', api_version: EXPECTED_API_VERSION, ollama: true }, status: 200 };
 
 const mockedAxios = axios as jest.Mocked<typeof axios>;
 const mockedSpawn = spawn as unknown as jest.Mock;
@@ -85,7 +89,7 @@ describe('BackendController', () => {
         mockedAxios.get.mockImplementation(async () => {
             calls++;
             if (calls <= 3) { throw new Error('ECONNREFUSED'); }
-            return { data: { ollama: true, index: true } } as any;
+            return HEALTHY as any;
         });
 
         const controller = new BackendController(makeContext());
@@ -100,7 +104,7 @@ describe('BackendController', () => {
     });
 
     it('only ever probes /health, never the bogus /健康 endpoint', async () => {
-        mockedAxios.get.mockResolvedValue({ data: {} } as any);
+        mockedAxios.get.mockResolvedValue(HEALTHY as any);
 
         const controller = new BackendController(makeContext());
         await controller.start();
@@ -111,7 +115,7 @@ describe('BackendController', () => {
     });
 
     it('adopts a backend that is already serving the port', async () => {
-        mockedAxios.get.mockResolvedValue({ data: { ollama: true } } as any);
+        mockedAxios.get.mockResolvedValue(HEALTHY as any);
 
         const controller = new BackendController(makeContext());
         await controller.start();
@@ -175,14 +179,15 @@ describe('BackendController', () => {
     });
 
     it('reports a crash after it was already ready', async () => {
-        mockedAxios.get.mockResolvedValue({ data: {} } as any);
+        recorded.settings['codelens.autoRestart'] = false;
+        mockedAxios.get.mockResolvedValue(HEALTHY as any);
         mockedSpawn.mockReturnValue(child);
 
         // Force a real spawn by failing the initial adopt probe once.
         let first = true;
         mockedAxios.get.mockImplementation(async () => {
             if (first) { first = false; throw new Error('ECONNREFUSED'); }
-            return { data: {} } as any;
+            return HEALTHY as any;
         });
 
         const controller = new BackendController(makeContext());
@@ -202,7 +207,7 @@ describe('BackendController', () => {
         let first = true;
         mockedAxios.get.mockImplementation(async () => {
             if (first) { first = false; throw new Error('ECONNREFUSED'); }
-            return { data: {} } as any;
+            return HEALTHY as any;
         });
 
         const controller = new BackendController(makeContext());
@@ -217,7 +222,7 @@ describe('BackendController', () => {
         let first = true;
         mockedAxios.get.mockImplementation(async () => {
             if (first) { first = false; throw new Error('ECONNREFUSED'); }
-            return { data: {} } as any;
+            return HEALTHY as any;
         });
 
         const controller = new BackendController(makeContext());
@@ -233,7 +238,7 @@ describe('BackendController', () => {
         let first = true;
         mockedAxios.get.mockImplementation(async () => {
             if (first) { first = false; throw new Error('ECONNREFUSED'); }
-            return { data: {} } as any;
+            return HEALTHY as any;
         });
 
         const controller = new BackendController(makeContext());
@@ -245,4 +250,84 @@ describe('BackendController', () => {
         expect(child.signals).toEqual(['SIGINT', 'SIGTERM', 'SIGKILL']);
         expect(controller.getState()).toBe('stopped');
     }, 20000);
+
+    it('refuses to adopt a different program on the port and says so', async () => {
+        mockedAxios.get.mockResolvedValue({ data: '<html>dev server</html>', status: 200 } as any);
+
+        const controller = new BackendController(makeContext());
+        const ok = await controller.start();
+
+        expect(ok).toBe(false);
+        expect(mockedSpawn).not.toHaveBeenCalled();
+        expect(recorded.errorMessages.join(' ')).toMatch(/already in use by another program/);
+        expect(recorded.errorMessages.join(' ')).toMatch(/codelens\.port/);
+    });
+
+    it('refuses to adopt a CodeLens backend speaking another API version', async () => {
+        mockedAxios.get.mockResolvedValue({ data: { service: 'codelens', version: '0.1.0', api_version: 1 }, status: 200 } as any);
+
+        const controller = new BackendController(makeContext());
+        expect(await controller.start()).toBe(false);
+        expect(recorded.errorMessages.join(' ')).toMatch(/needs API/);
+    });
+
+    it('a 404 from /health is another program, not CodeLens', async () => {
+        mockedAxios.get.mockResolvedValue({ data: { detail: 'Not Found' }, status: 404 } as any);
+        const controller = new BackendController(makeContext());
+        expect(await controller.start()).toBe(false);
+        expect(recorded.errorMessages.join(' ')).toMatch(/another program/);
+    });
+
+    it('points the backend at an index in global storage, not the install dir', async () => {
+        let first = true;
+        mockedAxios.get.mockImplementation(async () => {
+            if (first) { first = false; throw new Error('ECONNREFUSED'); }
+            return HEALTHY as any;
+        });
+        const controller = new BackendController(makeContext());
+        await controller.start();
+        const env = mockedSpawn.mock.calls[0][2].env;
+        expect(env.CODELENS_INDEX_PATH.replace(/\\/g, '/')).toBe('/storage/index');
+    });
+
+    it('restarts automatically after a crash, with backoff, and gives up after the limit', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+        try {
+            recorded.settings['codelens.autoRestart'] = true;
+            const children: FakeChild[] = [];
+            // The port answers only once a child has been spawned and is alive.
+            let up = false;
+            mockedSpawn.mockImplementation(() => {
+                const c = new FakeChild(); children.push(c); up = true; return c;
+            });
+            mockedAxios.get.mockImplementation(async () => {
+                if (!up) { throw new Error('ECONNREFUSED'); }
+                return HEALTHY as any;
+            });
+
+            const controller = new BackendController(makeContext());
+            const startPromise = controller.start();
+            await jest.advanceTimersByTimeAsync(300);
+            expect(await startPromise).toBe(true);
+
+            for (let i = 0; i < RESTART_BACKOFF_MS.length; i++) {
+                up = false;
+                children[children.length - 1].emit('exit', 1, null);
+                await Promise.resolve();
+                expect(controller.getState()).toBe('starting');
+                await jest.advanceTimersByTimeAsync(RESTART_BACKOFF_MS[i] + 600);
+                expect(controller.getState()).toBe('ready');
+            }
+            expect(mockedSpawn).toHaveBeenCalledTimes(1 + RESTART_BACKOFF_MS.length);
+
+            // One crash too many inside the window: stop and ask.
+            children[children.length - 1].emit('exit', 1, null);
+            await Promise.resolve();
+            expect(controller.getState()).toBe('failed');
+            expect(recorded.errorMessages.join(' ')).toMatch(/stopped restarting/);
+            await controller.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
 });

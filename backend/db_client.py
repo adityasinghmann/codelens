@@ -205,15 +205,26 @@ def filter_sql(filters: Optional[SearchFilters], alias: str = "c") -> tuple:
         return "1", []
     clauses: List[str] = []
     params: List[Any] = []
-    # Paths are matched at a segment start: `in:api` matches api/x.ts and
-    # src/api/x.ts. A leading '/' is prepended so the first segment counts too.
-    seg = f"('/' || lower({alias}.file_path)) LIKE ? ESCAPE '\\'"
+    # `in:x` names a directory (any depth: api/ and src/api/) or a file,
+    # with or without its extension (in:backend/db_client). It never matches
+    # a mere name prefix: in:backend must not match backendProcess.ts, and
+    # in:api must not match apikeys/. '/' is prepended so the first segment
+    # counts too; three patterns cover dir, exact file and file-sans-extension.
+    one = (f"(('/' || lower({alias}.file_path)) LIKE ? ESCAPE '\\' OR "
+           f"('/' || lower({alias}.file_path)) LIKE ? ESCAPE '\\' OR "
+           f"('/' || lower({alias}.file_path)) LIKE ? ESCAPE '\\')")
+
+    def path_params(value: str) -> List[str]:
+        v = _like_escape(normalize_rel_path(value).strip("/").lower())
+        return [f"%/{v}/%", f"%/{v}", f"%/{v}.%"]
+
     if filters.include_paths:
-        clauses.append("(" + " OR ".join([seg] * len(filters.include_paths)) + ")")
-        params += [f"%/{_like_escape(normalize_rel_path(p).lower())}%" for p in filters.include_paths]
+        clauses.append("(" + " OR ".join([one] * len(filters.include_paths)) + ")")
+        for p in filters.include_paths:
+            params += path_params(p)
     for p in filters.exclude_paths:
-        clauses.append("NOT " + seg)
-        params.append(f"%/{_like_escape(normalize_rel_path(p).lower())}%")
+        clauses.append("NOT " + one)
+        params += path_params(p)
     if filters.languages:
         clauses.append(f"{alias}.language IN ({','.join('?' * len(filters.languages))})")
         params += list(filters.languages)

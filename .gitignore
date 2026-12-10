@@ -19,3 +19,11 @@ dist/
 # Packaging / local env
 .venv/
 requirements.lock
+
+# Python packaging / test artefacts
+*.egg-info/
+.pytest_cache/
+__pycache__/
+# Demo and benchmark outputs
+demo/out/
+site/

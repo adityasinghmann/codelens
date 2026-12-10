@@ -62,13 +62,20 @@ def files(data):
     return sorted({r["file_path"] for r in data["results"]})
 
 
-async def test_in_matches_at_a_path_segment_start(store, make_repo, index_repo):
+async def test_in_matches_directories_at_any_depth_not_name_prefixes(store, make_repo, index_repo):
     indexer = await _index(store, make_repo, index_repo)
     data = await run_query("auth in:api", repo_id=indexer.repo_id, top_k=20)
-    # api/ and src/api/ match; apikeys/ does too (segment *starts* with api).
-    assert files(data) == ["api/auth.ts", "api/routes.py", "apikeys/store.py", "src/api/client.go"]
+    # api/ and src/api/ match; apikeys/ does NOT - in: names a directory.
+    assert files(data) == ["api/auth.ts", "api/routes.py", "src/api/client.go"]
     data = await run_query("auth in:api/", repo_id=indexer.repo_id, top_k=20)
-    assert "apikeys/store.py" in files(data)  # trailing slash is stripped
+    assert files(data) == ["api/auth.ts", "api/routes.py", "src/api/client.go"]
+
+
+async def test_in_also_names_a_file_with_or_without_extension(store, make_repo, index_repo):
+    indexer = await _index(store, make_repo, index_repo)
+    for spelling in ("api/routes.py", "api/routes", "routes"):
+        data = await run_query(f"auth in:{spelling}", repo_id=indexer.repo_id, top_k=20)
+        assert files(data) == ["api/routes.py"], spelling
 
 
 async def test_the_brief_example(store, make_repo, index_repo):

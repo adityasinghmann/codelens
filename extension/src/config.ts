@@ -9,6 +9,19 @@ import * as vscode from 'vscode';
 
 export const DEFAULT_PORT = 8000;
 
+/**
+ * HTTP contract version this extension speaks. Must equal API_VERSION in
+ * backend/__init__.py; a backend on the port with a different value is not
+ * adopted.
+ */
+export const EXPECTED_API_VERSION = 2;
+
+/** A `codelens.*` setting with a typed fallback. */
+export function getSetting<T>(key: string, fallback: T): T {
+    const value = vscode.workspace.getConfiguration('codelens').get<T>(key);
+    return value === undefined || value === null || (value as unknown) === '' ? fallback : value;
+}
+
 /** The configured backend port (`codelens.port`). */
 export function getPort(): number {
     const configured = vscode.workspace.getConfiguration('codelens').get<number>('port');

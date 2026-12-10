@@ -81,6 +81,8 @@ export interface QueryResponse {
     warnings: string[];
     /** Query tokens, for highlighting. */
     terms: string[];
+    /** Filters understood from the query string and the structured fields. */
+    filters: { in?: string[]; not_in?: string[]; lang?: string[]; kind?: string[]; path_prefix?: string[] };
 }
 
 /** GET /status response body. */
@@ -92,10 +94,22 @@ export interface StatusResponse {
     db_path: string;
     embed_model: string;
     watching: boolean;
+    embedded_chunks: number;
+    indexed_files: number;
+    watch_error: string | null;
+    schema_version: number;
+    index_bytes: number;
+    repositories: number;
+    indexing: boolean;
 }
 
 /** GET /health response body. */
 export interface HealthResponse {
+    /** Always "codelens" for a real CodeLens backend. */
+    service: string;
+    version: string;
+    /** Bumped on incompatible HTTP contract changes. */
+    api_version: number;
     /** Whether the Ollama server answered. */
     ollama: boolean;
     /** Whether the local index directory is present and readable. */
@@ -113,7 +127,16 @@ export interface HealthResponse {
  * They are not FastAPI response models, so the backend emits them as plain
  * dicts from indexer_worker(); the shapes below are that emission.
  */
-export type IndexEvent = IndexProgressEvent | IndexCompleteEvent | IndexErrorEvent | IndexNoticeEvent;
+export type IndexEvent =
+    IndexProgressEvent | IndexCompleteEvent | IndexErrorEvent | IndexNoticeEvent | IndexCancelledEvent;
+
+/** The run stopped early (cancel, or the client hung up). */
+export interface IndexCancelledEvent {
+    type: 'cancelled';
+    processed_files: number;
+    total_files: number;
+    duration_ms: number;
+}
 
 /** Informational, not an error - e.g. "indexing for keyword search only". */
 export interface IndexNoticeEvent {
@@ -148,6 +171,9 @@ export interface IndexCompleteEvent {
     mode: 'hybrid' | 'keyword_only';
     /** Files left out of the walk, by reason (gitignored, too_large, ...). */
     skipped_files: Record<string, number>;
+    /** False when the file watcher could not start; see watch_error. */
+    watching: boolean;
+    watch_error: string | null;
 }
 
 export interface IndexErrorEvent {
@@ -155,4 +181,39 @@ export interface IndexErrorEvent {
     message: string;
     /** Repository-relative path, or 'system' for a whole-run failure. */
     file: string;
+}
+
+
+/** POST /explain request body. Never contains search filters. */
+export interface ExplainRequest {
+    code: string;
+    file_path?: string;
+    symbol_name?: string;
+    language?: string;
+    question?: string | null;
+}
+
+export interface ExplainResponse {
+    explanation: string;
+    model: string;
+    explain_ms: number;
+}
+
+export interface SuggestResponse {
+    suggestions: { query: string; why: string }[];
+    languages: string[];
+    kinds: string[];
+}
+
+export interface RepositoryInfo {
+    repo_id: string;
+    root_path: string;
+    created_at: string;
+    updated_at: string;
+    indexed_chunks: number;
+    embedded_chunks: number;
+}
+
+export interface RepositoriesResponse {
+    repositories: RepositoryInfo[];
 }

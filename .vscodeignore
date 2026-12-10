@@ -33,3 +33,23 @@ docker-compose.yml
 .env
 .env.example
 .gitignore
+
+# Demo material, docs site, dev scripts and CI-only files.
+demo/**
+docs/**
+site/**
+scripts/**
+mkdocs.yml
+.devcontainer/**
+CHANGELOG.md.bak
+**/*.mjs
+backend.Dockerfile
+Dockerfile
+.dockerignore
+media/screenshots/**
+media/features/**
+media/demo.mp4
+**/*.egg-info/**
+.pytest_cache/**
+dist/extension/test/**
+tests/**
