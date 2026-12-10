@@ -12,6 +12,7 @@ import hashlib
 import asyncio
 import logging
 import threading
+import weakref
 from typing import List, Generator, Dict, Any, NamedTuple, Optional
 
 from watchdog.events import FileSystemEventHandler
@@ -24,16 +25,16 @@ from backend.db_client import (
     normalize_rel_path,
 )
 from backend.config import Settings
-from backend.tree_sitter_parser import LANGUAGES, extract_chunks, _sliding_window
+from backend.tree_sitter_parser import LANGUAGES, extract_chunks, chunk_text_file
 from backend.vector_store import VectorStore
+from backend.file_filter import FileFilter, IGNORE_DIRS, SUPPORTED_EXTENSIONS, IGNORE_FILES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-IGNORE_DIRS = {"node_modules", ".git", "vendor", "dist", "__pycache__", "build",
-               ".venv", "venv", ".vectorai_db", ".codelens_index", "out"}
-
-SUPPORTED_EXTENSIONS = set(LANGUAGES.keys()) | {".md", ".txt", ".toml", ".yaml", ".yml"}
+# IGNORE_DIRS and SUPPORTED_EXTENSIONS now live in backend/file_filter.py and
+# are re-exported here for existing imports.
+__all__ = ["Indexer", "chunk_file", "IGNORE_DIRS", "SUPPORTED_EXTENSIONS"]
 
 
 class EmbeddingDimensionMismatch(RuntimeError):
@@ -79,7 +80,7 @@ def chunk_file(file_path: str, repo_root: str, repo_id: str) -> ParsedFile:
     if ext in LANGUAGES:
         raw_chunks = extract_chunks(rel_path, content)
     else:
-        raw_chunks = _sliding_window(rel_path, content, "unknown")
+        raw_chunks = chunk_text_file(rel_path, content)
 
     for chunk in raw_chunks:
         chunk["content_hash"] = md5_hash(chunk["chunk_text"])
@@ -100,15 +101,39 @@ class Indexer:
         self.repo_id = self.db.ensure_repository(repo_path)
         self.observer: Optional[Observer] = None
         self.worker: Optional["_IndexWorker"] = None
-        self.ollama_client = AsyncClient(host=Settings.OLLAMA_HOST)
+        self.filter = FileFilter(repo_path)
+        #: Why files were left out of the last walk, e.g. {"gitignored": 12}.
+        self.last_skipped: Dict[str, int] = {}
+        # One Ollama client per event loop. A single client created here was
+        # used first from the API worker's loop and then, once this indexer
+        # became the live watcher, from the watcher's loop. httpx's async
+        # transport is bound to the loop that first used it, so every embed
+        # from the watcher failed with "Event loop is closed" and the edited
+        # file silently lost its vectors.
+        # Keyed weakly by the loop object itself, not id(loop): ids are reused
+        # once a loop is collected, which would hand a new loop the client of
+        # a dead one - the exact bug this replaces.
+        self._clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, AsyncClient]" = \
+            weakref.WeakKeyDictionary()
+        self._clients_lock = threading.Lock()
+
+    @property
+    def ollama_client(self) -> AsyncClient:
+        """The Ollama client for the event loop that is running right now."""
+        loop = asyncio.get_running_loop()
+        with self._clients_lock:
+            client = self._clients.get(loop)
+            if client is None:
+                client = AsyncClient(host=Settings.OLLAMA_HOST)
+                self._clients[loop] = client
+        return client
 
     def walk_repo(self) -> Generator[str, None, None]:
-        for root, dirs, files in os.walk(self.repo_path):
-            dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
-            for file in files:
-                ext = os.path.splitext(file)[1].lower()
-                if ext in SUPPORTED_EXTENSIONS:
-                    yield os.path.join(root, file)
+        files, skipped = self.filter.walk()
+        self.last_skipped = skipped
+        if skipped:
+            logger.info("Skipped while walking %s: %s", self.repo_path, skipped)
+        yield from files
 
     async def _embed_text(self, text: str) -> Optional[List[float]]:
         """
@@ -403,8 +428,12 @@ class _IndexWorker:
         try:
             if action == "remove":
                 self.indexer.remove_file(path)
-            else:
+            elif self.indexer.filter.should_index(path):
                 await self.indexer.reindex_file_async(path)
+            else:
+                # The file grew past the size cap, became minified, or was
+                # gitignored since it was indexed: it must leave the index.
+                self.indexer.remove_file(path)
         except Exception as e:
             logger.error("Watcher %s failed for %s: %s", action, path, e)
 
@@ -442,11 +471,15 @@ class RepoEventHandler(FileSystemEventHandler):
         self.worker = worker
 
     def _is_indexable(self, src_path: str) -> bool:
-        ext = os.path.splitext(src_path)[1].lower()
-        if ext not in LANGUAGES:
-            return False
-        parts = os.path.normpath(src_path).split(os.sep)
-        return not any(ign in parts for ign in IGNORE_DIRS)
+        """Same predicate as the full walk, path-only so it works for deletes."""
+        return self.indexer.filter.check_path(src_path) is None
+
+    def _ignore_file_changed(self, path: str) -> bool:
+        """An edited .gitignore changes what is indexable; drop the cache."""
+        if os.path.basename(path) in IGNORE_FILES:
+            self.indexer.filter.invalidate()
+            return True
+        return False
 
     def _in_repo(self, path: str) -> bool:
         """Guard against events for paths outside this indexer's repository."""
@@ -457,6 +490,8 @@ class RepoEventHandler(FileSystemEventHandler):
             return False
 
     def on_created(self, event):
+        if not event.is_directory and self._ignore_file_changed(event.src_path):
+            return
         if event.is_directory or not self._is_indexable(event.src_path):
             return
         if self._in_repo(event.src_path):
@@ -464,6 +499,8 @@ class RepoEventHandler(FileSystemEventHandler):
             self.worker.submit("index", event.src_path)
 
     def on_modified(self, event):
+        if not event.is_directory and self._ignore_file_changed(event.src_path):
+            return
         if event.is_directory or not self._is_indexable(event.src_path):
             return
         if self._in_repo(event.src_path):

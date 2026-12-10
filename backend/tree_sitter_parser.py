@@ -35,6 +35,8 @@ import tree_sitter_javascript
 import tree_sitter_go
 import tree_sitter_rust
 import tree_sitter_java
+import tree_sitter_c
+import tree_sitter_cpp
 
 logger = logging.getLogger(__name__)
 
@@ -55,14 +57,38 @@ _LANG_DEFS: dict[str, tuple[Language, str]] = {
     ".java": (Language(tree_sitter_java.language()),                      "java"),
 }
 
-# Optional C/C++
-try:
-    import tree_sitter_cpp
-    _LANG_DEFS[".cpp"] = (Language(tree_sitter_cpp.language()), "cpp")
-    _LANG_DEFS[".cc"] = (Language(tree_sitter_cpp.language()), "cpp")
-    _LANG_DEFS[".h"] = (Language(tree_sitter_cpp.language()), "cpp")
-except ImportError:
-    pass
+# C, C++ and CUDA. CUDA has no maintained Python grammar wheel; it is a C++
+# dialect, and the C++ grammar recovers around `__global__`/`__device__` with a
+# local ERROR node while still exposing the function_definition and its
+# declarator, so .cu/.cuh are parsed as C++ and labelled "cuda" so `lang:cuda`
+# can tell them apart. `.h` is ambiguous between C and C++; the C++ grammar is
+# a superset for the declarations we extract, so it wins.
+_C_LANG = Language(tree_sitter_c.language())
+_CPP_LANG = Language(tree_sitter_cpp.language())
+_LANG_DEFS.update({
+    ".c":   (_C_LANG,   "c"),
+    ".cpp": (_CPP_LANG, "cpp"),
+    ".cc":  (_CPP_LANG, "cpp"),
+    ".cxx": (_CPP_LANG, "cpp"),
+    ".hpp": (_CPP_LANG, "cpp"),
+    ".hh":  (_CPP_LANG, "cpp"),
+    ".h":   (_CPP_LANG, "cpp"),
+    ".cu":  (_CPP_LANG, "cuda"),
+    ".cuh": (_CPP_LANG, "cuda"),
+})
+
+# Non-code files that are still worth searching. They are chunked by
+# chunk_text_file() below rather than by a grammar, but they carry a real
+# language label instead of "unknown" so they can be filtered with `lang:`.
+TEXT_LANGUAGES: dict[str, str] = {
+    ".md": "markdown",
+    ".markdown": "markdown",
+    ".rst": "text",
+    ".txt": "text",
+    ".toml": "toml",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+}
 
 # Public: just the extension set (for the file walker)
 LANGUAGES: dict[str, Language] = {ext: lang for ext, (lang, _) in _LANG_DEFS.items()}
@@ -83,7 +109,9 @@ LEAF_NODE_TYPES: dict[str, set[str]] = {
     "go":         {"function_declaration", "method_declaration"},
     "rust":       {"function_item"},
     "java":       {"method_declaration", "constructor_declaration"},
+    "c":          {"function_definition"},
     "cpp":        {"function_definition"},
+    "cuda":       {"function_definition"},
 }
 
 # Emitted header-only; traversal DOES descend into them.
@@ -95,7 +123,9 @@ CONTAINER_NODE_TYPES: dict[str, set[str]] = {
     "go":         {"type_declaration"},
     "rust":       {"impl_item", "struct_item", "mod_item", "trait_item"},
     "java":       {"class_declaration", "interface_declaration", "enum_declaration"},
-    "cpp":        {"class_specifier", "struct_specifier"},
+    "c":          {"struct_specifier"},
+    "cpp":        {"class_specifier", "struct_specifier", "namespace_definition"},
+    "cuda":       {"class_specifier", "struct_specifier", "namespace_definition"},
 }
 
 # Mapping from AST node type to the symbol_type we report.
@@ -120,11 +150,44 @@ _SYMBOL_TYPES: dict[str, str] = {
     "struct_specifier": "struct",
     "impl_item": "impl",
     "mod_item": "module",
+    "namespace_definition": "module",
     "enum_declaration": "enum",
 }
 
 _NAME_NODE_TYPES = {"identifier", "name", "type_identifier", "property_identifier",
                     "field_identifier", "constant"}
+
+# Node types that can sit at the bottom of a C/C++ declarator chain.
+_DECLARATOR_NAMES = {"identifier", "field_identifier", "qualified_identifier",
+                     "destructor_name", "operator_name", "type_identifier",
+                     "namespace_identifier"}
+
+
+def _declarator_name(node, source_bytes: bytes) -> Optional[str]:
+    """
+    Name of a C/C++ function_definition.
+
+    C and C++ put the name at the bottom of a declarator chain
+    (function_definition -> function_declarator -> identifier, possibly through
+    pointer_declarator or reference_declarator), and the definition itself has
+    no `name` field. Without this, the generic lookup below fell through to the
+    `type` field and every C++ function was named after its return type -
+    `int`, `void` - which made them unfindable by name.
+    """
+    current = node
+    for _ in range(8):  # declarator chains are shallow; bound it anyway
+        try:
+            nxt = current.child_by_field_name("declarator")
+        except Exception:
+            nxt = None
+        if nxt is None:
+            break
+        if nxt.type in _DECLARATOR_NAMES:
+            text = _node_text(source_bytes, nxt)
+            # ns::Foo::qux -> qux; the qualifier is scope, not the name.
+            return text.split("::")[-1]
+        current = nxt
+    return None
 
 
 def _node_text(source_bytes: bytes, node) -> str:
@@ -145,6 +208,12 @@ def _get_symbol_name(node, source_bytes: bytes) -> str:
         for child in node.children:
             if child.type in {"function_definition", "class_definition"}:
                 return _get_symbol_name(child, source_bytes)
+
+    if node.type == "function_definition" and node.child_by_field_name("body") is not None \
+            and node.child_by_field_name("declarator") is not None:
+        found = _declarator_name(node, source_bytes)
+        if found:
+            return found
 
     # A `name:` field is the most reliable source when the grammar has one.
     try:
@@ -255,7 +324,7 @@ def extract_chunks(file_path: str, content: str) -> list[dict]:
     """
     ext = os.path.splitext(file_path)[1].lower()
     if ext not in _LANG_DEFS:
-        return _sliding_window(file_path, content, "unknown")
+        return chunk_text_file(file_path, content)
 
     language, lang_name = _LANG_DEFS[ext]
     source_bytes = content.encode("utf-8")
@@ -374,3 +443,106 @@ def _sliding_window(file_path: str, content: str, lang_name: str,
             "chunk_text":     text,
         })
     return chunks
+
+
+# ---------------------------------------------------------------------------
+# Non-code files
+# ---------------------------------------------------------------------------
+
+_HEADING_PREFIX = "#"
+#: A Markdown section longer than this is split into windows, so one huge
+#: section cannot become a single chunk that drowns the embedding.
+MAX_SECTION_LINES = 80
+
+
+def _markdown_sections(file_path: str, content: str) -> list[dict]:
+    """
+    Split Markdown at ATX headings (`#`, `##`, ...).
+
+    A section is the heading plus everything up to the next heading of any
+    level, named after the heading text and qualified by its parent headings
+    (`README.Setup.Windows`), so a search for "windows setup" can land on the
+    exact section rather than on a 40-line window that happens to contain it.
+    Fenced code blocks are respected: a `#` comment inside ``` is not a heading.
+    """
+    module_name = os.path.splitext(os.path.basename(file_path))[0]
+    lines = content.splitlines()
+    sections: list[tuple[int, int, str, list[str]]] = []  # (start, level, title, path)
+    stack: list[tuple[int, str]] = []
+    in_fence = False
+
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped.startswith(_HEADING_PREFIX):
+            continue
+        hashes = len(stripped) - len(stripped.lstrip("#"))
+        if hashes > 6 or (len(stripped) > hashes and stripped[hashes] != " "):
+            continue
+        title = stripped[hashes:].strip().strip("#").strip()
+        if not title:
+            continue
+        while stack and stack[-1][0] >= hashes:
+            stack.pop()
+        parents = [t for _, t in stack]
+        stack.append((hashes, title))
+        sections.append((i, hashes, title, parents))
+
+    if not sections:
+        return _sliding_window(file_path, content, "markdown")
+
+    chunks: list[dict] = []
+    # Preamble before the first heading, if it has any content.
+    if sections[0][0] > 0 and "\n".join(lines[:sections[0][0]]).strip():
+        chunks.extend(_sliding_window(file_path, "\n".join(lines[:sections[0][0]]), "markdown"))
+
+    for idx, (start, _level, title, parents) in enumerate(sections):
+        end = sections[idx + 1][0] if idx + 1 < len(sections) else len(lines)
+        body = lines[start:end]
+        text = "\n".join(body).strip()
+        if not text:
+            continue
+        qualified = ".".join([module_name, *parents, title])
+        parent = ".".join(parents) or None
+        if len(body) <= MAX_SECTION_LINES:
+            chunks.append({
+                "file_path": file_path,
+                "start_line": start + 1,
+                "end_line": end,
+                "symbol_name": title,
+                "qualified_name": qualified,
+                "symbol_type": "section",
+                "parent_symbol": parent,
+                "language": "markdown",
+                "chunk_text": text,
+            })
+            continue
+        # Oversized section: window it, but keep the heading in every window
+        # so each piece stays attributable to its section.
+        for piece in _sliding_window(file_path, "\n".join(body), "markdown"):
+            piece["start_line"] += start
+            piece["end_line"] += start
+            piece["symbol_name"] = f"{title} ({piece['start_line']}-{piece['end_line']})"
+            piece["qualified_name"] = f"{qualified}.{piece['start_line']}"
+            piece["symbol_type"] = "section"
+            piece["parent_symbol"] = parent
+            if not piece["chunk_text"].lstrip().startswith("#"):
+                piece["chunk_text"] = f"{'#' * _level} {title}\n{piece['chunk_text']}"
+            chunks.append(piece)
+    return chunks
+
+
+def chunk_text_file(file_path: str, content: str) -> list[dict]:
+    """
+    Chunk a non-code file: Markdown by section, everything else by window.
+
+    Always labelled with a real language (markdown, yaml, toml, text) taken
+    from TEXT_LANGUAGES, never "unknown".
+    """
+    ext = os.path.splitext(file_path)[1].lower()
+    lang = TEXT_LANGUAGES.get(ext, "text")
+    if lang == "markdown":
+        return _markdown_sections(file_path, content)
+    return _sliding_window(file_path, content, lang)

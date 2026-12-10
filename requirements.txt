@@ -16,7 +16,11 @@ tree-sitter-javascript
 tree-sitter-go
 tree-sitter-rust
 tree-sitter-java
+tree-sitter-c
+tree-sitter-cpp
 watchdog>=4.0.0
+# .gitignore semantics for deciding what to index.
+pathspec>=0.12
 rich>=13.7.1
 numpy>=1.26.0
 python-dotenv>=1.0.1

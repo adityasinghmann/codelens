@@ -35,3 +35,13 @@ class Settings:
 
     # Chunks handed to the embedder per batch.
     EMBED_BATCH_SIZE: int = max(1, int(os.getenv("EMBED_BATCH_SIZE", "20")))
+
+    # Files larger than this are not indexed. Generated data files and vendored
+    # bundles are the usual culprits, and they are rarely what anyone searches
+    # for.
+    MAX_FILE_BYTES: int = int(os.getenv("CODELENS_MAX_FILE_BYTES", str(1_000_000)))
+
+    # Minified-file heuristic: average or maximum line length above these marks
+    # a file as generated and it is skipped. See backend/file_filter.py.
+    MINIFIED_AVG_LINE: int = int(os.getenv("CODELENS_MINIFIED_AVG_LINE", "300"))
+    MINIFIED_MAX_LINE: int = int(os.getenv("CODELENS_MINIFIED_MAX_LINE", "10000"))
