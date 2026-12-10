@@ -136,7 +136,9 @@ def test_multibyte_source_keeps_exact_text_and_lines(tmp_path):
         '    return "✓"\n'
     )
     chunks = {c["symbol_name"]: c for c in extract_chunks("u.py", src)}
-    assert chunks["grüße"]["chunk_text"].startswith("def grüße(名前):")
+    # The comment directly above is attached as the symbol's doc comment.
+    assert chunks["grüße"]["chunk_text"].startswith("# 日本語のコメント — ünïcödé\ndef grüße(名前):")
+    assert chunks["grüße"]["start_line"] == 1
     assert "👋" in chunks["grüße"]["chunk_text"]
     assert chunks["after_emoji"]["chunk_text"] == 'def after_emoji():\n    return "✓"'
     assert chunks["after_emoji"]["start_line"] == 6
@@ -254,3 +256,50 @@ def test_each_event_loop_gets_its_own_ollama_client(store, make_repo):
     # the first, now-closed loop.
     other = asyncio.run(grab())
     assert other is not first_loop_client
+
+
+# -- doc comments and Go receivers ---------------------------------------------
+
+GO_SRC = """package rl
+
+// Limiter limits requests.
+type Limiter struct{ n int }
+
+// Allow reports whether a request may proceed.
+// It spends a token.
+func (l *Limiter) Allow() bool { return true }
+
+// unrelated comment, separated by a blank line
+
+func Free() {}
+"""
+
+TS_DOC = """/** Check a token. */
+export function validateToken(t: string): boolean { return !!t; }
+
+// Adds one.
+export const inc = (x: number) => x + 1;
+"""
+
+
+def test_go_methods_are_qualified_by_their_receiver_and_types_are_named():
+    chunks = {c["qualified_name"]: c for c in extract_chunks("rl.go", GO_SRC)}
+    assert "rl.Limiter.Allow" in chunks
+    assert chunks["rl.Limiter.Allow"]["symbol_type"] == "method"
+    assert chunks["rl.Limiter.Allow"]["parent_symbol"] == "Limiter"
+    assert "rl.Limiter" in chunks  # the type, not "type_declaration"
+
+
+def test_doc_comments_directly_above_are_attached():
+    chunks = {c["symbol_name"]: c for c in extract_chunks("rl.go", GO_SRC)}
+    allow = chunks["Allow"]
+    assert allow["chunk_text"].startswith("// Allow reports whether a request may proceed.\n// It spends a token.\nfunc")
+    assert allow["start_line"] == 6
+    # A comment separated by a blank line is about something else.
+    assert "unrelated" not in chunks["Free"]["chunk_text"]
+
+
+def test_doc_comments_through_export_and_const_wrappers():
+    chunks = {c["symbol_name"]: c for c in extract_chunks("a.ts", TS_DOC)}
+    assert chunks["validateToken"]["chunk_text"].startswith("/** Check a token. */")
+    assert chunks["inc"]["chunk_text"].startswith("// Adds one.")

@@ -57,3 +57,27 @@ def test_hybrid_is_not_meaningfully_worse_than_either_half_at_recall5(report):
     n = report["queries"]
     hits = {m: round(modes[m]["recall@5"] * n) for m in ("semantic", "keyword", "hybrid")}
     assert hits["hybrid"] >= max(hits["semantic"], hits["keyword"]) - 1, hits
+
+
+# -- the demo corpus: the queries the demo video shows -------------------------
+
+@pytest.fixture(scope="module")
+def demo_report():
+    class Args:
+        embedder, sweep, corpus = "hash", False, "demo"
+    saved = (eval_run.Indexer._embed_text, eval_run.query_module.embed_query)
+    try:
+        return asyncio.run(eval_run.main_async(Args()))
+    finally:
+        eval_run.Indexer._embed_text, eval_run.query_module.embed_query = saved
+
+
+def test_every_demo_query_finds_its_answer(demo_report):
+    """If a demo scene stops working, CI says so before the video does."""
+    hybrid = demo_report["modes"]["hybrid"]
+    assert hybrid["recall@5"] >= 0.95, hybrid["misses"]
+    assert hybrid["by_category"]["symbol"]["recall@1"] == 1.0
+
+
+def test_offline_keyword_mode_answers_the_demo(demo_report):
+    assert demo_report["modes"]["keyword"]["recall@5"] >= 0.95

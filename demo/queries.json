@@ -1,0 +1,216 @@
+{
+  "_doc": "Queries shown in the demos AND run by tests/eval (corpus 'demo'). 'expect' lists acceptable answers as qualified-name suffixes. 'scene' marks the ones the video shows.",
+  "queries": [
+    {
+      "scene": "semantic",
+      "q": "where do we retry failed requests",
+      "cat": "nl",
+      "expect": [
+        "retry.retry_with_backoff",
+        "client.fetchWithRetry",
+        "RetryingTransport.RoundTrip",
+        "proxy.RetryingTransport"
+      ]
+    },
+    {
+      "scene": "exact",
+      "q": "validateToken",
+      "cat": "symbol",
+      "expect": [
+        "auth.validateToken",
+        "tokens.validate_token",
+        "jwt.ValidateToken"
+      ]
+    },
+    {
+      "scene": "partial",
+      "q": "retry",
+      "cat": "partial",
+      "expect": [
+        "retry.retry_with_backoff",
+        "client.fetchWithRetry",
+        "proxy.RetryingTransport",
+        "RetryingTransport.RoundTrip"
+      ]
+    },
+    {
+      "scene": "filtered",
+      "q": "auth in:api -in:tests lang:ts",
+      "cat": "filtered",
+      "expect": [
+        "auth.validateToken",
+        "auth.decodeToken",
+        "auth.refreshSession",
+        "auth.Session"
+      ]
+    },
+    {
+      "scene": "offline",
+      "q": "rate limit requests per client",
+      "cat": "nl",
+      "expect": [
+        "Limiter.Allow",
+        "Limiter.Middleware",
+        "limiter.Limiter"
+      ]
+    },
+    {
+      "q": "how are passwords hashed",
+      "cat": "nl",
+      "expect": [
+        "passwords.hash_password"
+      ]
+    },
+    {
+      "q": "charge the card only once",
+      "cat": "nl",
+      "expect": [
+        "charge.charge_card"
+      ]
+    },
+    {
+      "q": "visibility timeout for unacknowledged jobs",
+      "cat": "nl",
+      "expect": [
+        "JobQueue.pop",
+        "queue.JobQueue"
+      ]
+    },
+    {
+      "q": "format money for display",
+      "cat": "nl",
+      "expect": [
+        "format.formatCurrency"
+      ]
+    },
+    {
+      "q": "apply a discount coupon",
+      "cat": "nl",
+      "expect": [
+        "discounts.apply_coupon",
+        "discounts.compute_total"
+      ]
+    },
+    {
+      "q": "paginate a customer's orders",
+      "cat": "nl",
+      "expect": [
+        "OrderRepository.list_for_customer",
+        "routes.list_orders"
+      ]
+    },
+    {
+      "q": "report that the gateway is up",
+      "cat": "nl",
+      "expect": [
+        "health.Handler"
+      ]
+    },
+    {
+      "q": "token bucket",
+      "cat": "partial",
+      "expect": [
+        "Limiter.Allow",
+        "limiter.Limiter",
+        "limiter.bucket"
+      ]
+    },
+    {
+      "q": "email a receipt after ordering",
+      "cat": "nl",
+      "expect": [
+        "email.send_order_confirmation"
+      ]
+    },
+    {
+      "q": "database schema migrations",
+      "cat": "nl",
+      "expect": [
+        "migrations.run_migrations"
+      ]
+    },
+    {
+      "q": "connection pool",
+      "cat": "partial",
+      "expect": [
+        "connection.ConnectionPool",
+        "connection.get_connection"
+      ]
+    },
+    {
+      "q": "make a thumbnail of an uploaded image",
+      "cat": "nl",
+      "expect": [
+        "resize.resize_image"
+      ]
+    },
+    {
+      "q": "invoice pdf",
+      "cat": "partial",
+      "expect": [
+        "invoice.generate_invoice_pdf"
+      ]
+    },
+    {
+      "q": "give money back",
+      "cat": "nl",
+      "expect": [
+        "refunds.refund_order"
+      ]
+    },
+    {
+      "q": "cartTotal",
+      "cat": "symbol",
+      "expect": [
+        "cart.cartTotal"
+      ]
+    },
+    {
+      "q": "exponential_backoff",
+      "cat": "symbol",
+      "expect": [
+        "backoff.exponential_backoff"
+      ]
+    },
+    {
+      "q": "RequireJWT",
+      "cat": "symbol",
+      "expect": [
+        "jwt.RequireJWT"
+      ]
+    },
+    {
+      "q": "token lang:go kind:function",
+      "cat": "filtered",
+      "expect": [
+        "jwt.ValidateToken",
+        "jwt.RequireJWT"
+      ]
+    },
+    {
+      "q": "validate_token -in:tests lang:py",
+      "cat": "filtered",
+      "expect": [
+        "tokens.validate_token"
+      ]
+    },
+    {
+      "q": "kind:section in:docs",
+      "cat": "filtered",
+      "expect": [
+        "architecture.Architecture",
+        "Architecture.Retries",
+        "Architecture.Authentication",
+        "Request flow"
+      ]
+    }
+  ],
+  "explain": {
+    "file": "services/orders/app/net/retry.py",
+    "symbol": "retry_with_backoff"
+  },
+  "similar": {
+    "file": "gateway/proxy/proxy.go",
+    "symbol": "RoundTrip"
+  }
+}

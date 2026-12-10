@@ -44,7 +44,22 @@ from backend.db_client import make_store  # noqa: E402
 from backend.indexer import Indexer, chunk_file  # noqa: E402
 from backend.query import parse_query, run_query  # noqa: E402
 from backend.text import query_tokens, split_identifier  # noqa: E402
-from tests.eval.queries import QUERIES  # noqa: E402
+from tests.eval.queries import QUERIES as REPO_QUERIES  # noqa: E402
+
+DEMO_ROOT = os.path.join(ROOT, "demo", "sample-repo")
+
+
+def load_demo_queries():
+    with open(os.path.join(ROOT, "demo", "queries.json"), encoding="utf-8") as fh:
+        return [{k: q[k] for k in ("q", "cat", "expect")} for q in json.load(fh)["queries"]]
+
+
+#: Which labelled set to run: "repo" (this codebase) or "demo" (the sample repo).
+CORPORA = {
+    "repo": (ROOT, ("backend", "extension/src"), lambda: REPO_QUERIES),
+    "demo": (DEMO_ROOT, ("",), load_demo_queries),
+}
+QUERIES = REPO_QUERIES
 
 HASH_DIM = 1024
 MODES = ("semantic", "keyword", "hybrid")
@@ -82,13 +97,13 @@ def install_hash_embedder() -> None:
     query_module.embed_query = q  # type: ignore[assignment]
 
 
-async def build_index(index_dir: str) -> str:
+async def build_index(index_dir: str, root: str = ROOT, dirs=EVAL_DIRS) -> str:
     db_client._db_instance = make_store(index_dir)
-    indexer = Indexer(ROOT)
+    indexer = Indexer(root)
     files = [p for p in indexer.walk_repo()
-             if os.path.relpath(p, ROOT).replace(os.sep, "/").startswith(EVAL_DIRS)]
+             if os.path.relpath(p, root).replace(os.sep, "/").startswith(tuple(dirs))]
     for path in files:
-        await indexer.index_file(chunk_file(path, ROOT, indexer.repo_id))
+        await indexer.index_file(chunk_file(path, root, indexer.repo_id))
     return indexer.repo_id
 
 
@@ -101,12 +116,13 @@ def first_hit(results: List[Dict], expect: List[str]) -> Optional[int]:
     return None
 
 
-async def evaluate(repo_id: str, modes=MODES, top_k: int = 10) -> Dict:
+async def evaluate(repo_id: str, modes=MODES, top_k: int = 10, queries=None) -> Dict:
+    queries = queries if queries is not None else QUERIES
     report: Dict[str, Dict] = {}
     for mode in modes:
         ranks, latencies, per_cat = [], [], {}
         misses = []
-        for item in QUERIES:
+        for item in queries:
             t0 = time.perf_counter()
             data = await run_query(item["q"], repo_id=repo_id, top_k=top_k, mode=mode)
             latencies.append((time.perf_counter() - t0) * 1000)
@@ -138,7 +154,7 @@ def latency(samples: List[float]) -> Dict[str, float]:
             "p95_ms": round(ordered[min(len(ordered) - 1, int(0.95 * (len(ordered) - 1) + 0.5))], 1)}
 
 
-async def sweep(repo_id: str) -> List[Dict]:
+async def sweep(repo_id: str, queries=None) -> List[Dict]:
     """Hybrid quality across RRF k and exact-symbol bonus values."""
     rows = []
     original = (query_module.RRF_K, query_module.EXACT_SYMBOL_BONUS)
@@ -146,7 +162,7 @@ async def sweep(repo_id: str) -> List[Dict]:
         for k in (10, 30, 60, 100):
             for bonus in (0.0, 0.01, 0.05):
                 query_module.RRF_K, query_module.EXACT_SYMBOL_BONUS = k, bonus
-                r = (await evaluate(repo_id, modes=("hybrid",)))["hybrid"]
+                r = (await evaluate(repo_id, modes=("hybrid",), queries=queries))["hybrid"]
                 rows.append({"rrf_k": k, "exact_bonus": bonus,
                              **{m: r[m] for m in ("recall@1", "recall@5", "mrr@10")}})
     finally:
@@ -157,26 +173,29 @@ async def sweep(repo_id: str) -> List[Dict]:
 async def main_async(args) -> Dict:
     if args.embedder == "hash":
         install_hash_embedder()
+    root, dirs, load = CORPORA[getattr(args, "corpus", "repo")]
+    queries = load()
     with tempfile.TemporaryDirectory() as tmp:
-        repo_id = await build_index(tmp)
+        repo_id = await build_index(tmp, root, dirs)
         store = db_client.get_db()
         out = {
+            "corpus": getattr(args, "corpus", "repo"),
             "embedder": ("hash (deterministic lexical stand-in - NOT a semantic model)"
                          if args.embedder == "hash" else f"ollama:{Settings.EMBED_MODEL}"),
             "vector_backend": getattr(store, "vector_backend", "?"),
-            "queries": len(QUERIES),
+            "queries": len(queries),
             "indexed_chunks": store.count(repo_id),
             "embedded_chunks": store.count_embedded(repo_id),
-            "modes": await evaluate(repo_id),
+            "modes": await evaluate(repo_id, queries=queries),
         }
         if args.sweep:
-            out["sweep"] = await sweep(repo_id)
+            out["sweep"] = await sweep(repo_id, queries)
         db_client._db_instance = None
     return out
 
 
 def print_report(r: Dict) -> None:
-    print(f"Embedder: {r['embedder']}   vector backend: {r['vector_backend']}")
+    print(f"Corpus: {r['corpus']}   embedder: {r['embedder']}   vector backend: {r['vector_backend']}")
     print(f"{r['queries']} queries over {r['indexed_chunks']} chunks "
           f"({r['embedded_chunks']} embedded)\n")
     print(f"{'mode':10} {'R@1':>6} {'R@5':>6} {'MRR@10':>7} {'p50':>8} {'p95':>8}")
@@ -200,6 +219,8 @@ def print_report(r: Dict) -> None:
 def main(argv=None) -> Dict:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--embedder", choices=("hash", "ollama"), default="hash")
+    ap.add_argument("--corpus", choices=tuple(CORPORA), default="repo",
+                    help="repo: this codebase (44 queries); demo: demo/sample-repo (the demo queries)")
     ap.add_argument("--sweep", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--misses", action="store_true", help="list queries missing the top 5")

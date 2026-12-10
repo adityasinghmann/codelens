@@ -215,6 +215,13 @@ def _get_symbol_name(node, source_bytes: bytes) -> str:
         if found:
             return found
 
+    if node.type == "type_declaration":  # Go: type Limiter struct {...}
+        for child in node.children:
+            if child.type in ("type_spec", "type_alias"):
+                named = child.child_by_field_name("name")
+                if named is not None:
+                    return _node_text(source_bytes, named)
+
     # A `name:` field is the most reliable source when the grammar has one.
     try:
         named = node.child_by_field_name("name")
@@ -244,6 +251,63 @@ def _get_symbol_name(node, source_bytes: bytes) -> str:
         pass
 
     return node.type
+
+
+_COMMENT_TYPES = {"comment", "line_comment", "block_comment"}
+
+# Wrappers whose previous sibling is where a declaration's doc comment lives:
+# `/** doc */ export function f` puts the comment beside export_statement,
+# and `// doc` above `const f = () => ...` sits beside lexical_declaration.
+_DOC_ANCHORS = {"export_statement", "lexical_declaration", "variable_declarator",
+                "variable_declaration", "decorated_definition"}
+
+
+def _leading_comments(node, source_bytes: bytes):
+    """
+    The comment block directly above a declaration, as (text, first_row).
+
+    In Go, Rust, Java, C, C++ and TypeScript a doc comment is a SIBLING that
+    precedes the declaration, not part of it, so a chunk built from the
+    declaration node alone loses the one sentence that says what the code is
+    for. Comments are collected upwards while each is on the line directly
+    above the previous one, so a comment separated by a blank line - usually
+    about something else - is not attached.
+    """
+    anchor = node
+    while anchor.parent is not None and anchor.parent.type in _DOC_ANCHORS:
+        anchor = anchor.parent
+    pieces = []
+    expected_row = anchor.start_point.row - 1
+    sibling = anchor.prev_sibling
+    first_row = None
+    while sibling is not None and sibling.type in _COMMENT_TYPES \
+            and sibling.end_point.row >= expected_row:
+        pieces.append(_node_text(source_bytes, sibling))
+        first_row = sibling.start_point.row
+        expected_row = sibling.start_point.row - 1
+        sibling = sibling.prev_sibling
+    if not pieces:
+        return "", None
+    return "\n".join(reversed(pieces)), first_row
+
+
+def _go_receiver(node, source_bytes: bytes) -> Optional[str]:
+    """`func (l *Limiter) Allow()` -> "Limiter": Go methods belong to their receiver type."""
+    if node.type != "method_declaration":
+        return None
+    try:
+        receiver = node.child_by_field_name("receiver")
+    except Exception:
+        receiver = None
+    if receiver is None:
+        return None
+    stack = [receiver]
+    while stack:
+        current = stack.pop()
+        if current.type == "type_identifier":
+            return _node_text(source_bytes, current)
+        stack.extend(reversed(current.children))
+    return None
 
 
 def _effective_node(node):
@@ -373,9 +437,13 @@ def extract_chunks(file_path: str, content: str) -> list[dict]:
 
             if is_leaf or is_container:
                 symbol_name = _get_symbol_name(node, source_bytes)
-                symbol_type = _symbol_type_for(node, parent_symbol)
+                # Go methods are declared at top level but belong to their
+                # receiver type, so qualify them by it: Limiter.Allow.
+                owner = parent_symbol or _go_receiver(node, source_bytes)
+                symbol_type = "method" if owner and not parent_symbol and lang_name == "go" \
+                    else _symbol_type_for(node, parent_symbol)
                 qualified = ".".join(
-                    p for p in (module_name, parent_symbol, symbol_name) if p
+                    p for p in (module_name, owner, symbol_name) if p
                 )
 
                 if is_container:
@@ -383,14 +451,20 @@ def extract_chunks(file_path: str, content: str) -> list[dict]:
                 else:
                     chunk_text = _node_text(source_bytes, node)
 
+                doc, doc_row = _leading_comments(node, source_bytes)
+                start_row = node.start_point.row
+                if doc:
+                    chunk_text = f"{doc}\n{chunk_text}"
+                    start_row = doc_row
+
                 chunks.append({
                     "file_path":      file_path,
-                    "start_line":     node.start_point.row + 1,
+                    "start_line":     start_row + 1,
                     "end_line":       node.end_point.row + 1,
                     "symbol_name":    symbol_name,
                     "qualified_name": qualified,
                     "symbol_type":    symbol_type,
-                    "parent_symbol":  parent_symbol,
+                    "parent_symbol":  owner,
                     "language":       lang_name,
                     "chunk_text":     chunk_text,
                 })
