@@ -15,6 +15,12 @@ Measures four things a user feels:
 A metric fails when it is more than TOLERANCE (20%) worse than the baseline,
 with a small absolute slack (SLACK) so a 2 ms measurement does not fail on
 0.5 ms of timer noise.
+
+Noise control. Shared CI runners vary run to run: the same commit measured a
+single cold start at 873 ms and 925 ms. So timings are medians of several
+samples (cold start: COLD_START_SAMPLES separate launches), and a metric over
+budget is measured a second time; it fails only if it is over budget both
+times. A real regression is over budget every time; a noisy neighbour is not.
 The baseline in perf/budgets.json says which machine produced it; CI runners
 differ from laptops, so re-record it with --write-baseline on the runner that
 enforces it when it moves there.
@@ -41,6 +47,8 @@ BUDGETS = os.path.join(ROOT, "perf", "budgets.json")
 TOLERANCE = 0.20
 #: Absolute slack added to every limit, by unit suffix.
 SLACK = {"_ms": 5.0, "_mb": 5.0}
+#: Separate backend launches whose median is the cold-start figure.
+COLD_START_SAMPLES = 5
 
 
 def free_port() -> int:
@@ -72,22 +80,45 @@ def wait_health(port: int, timeout: float = 60.0) -> float:
     raise RuntimeError("backend did not become healthy")
 
 
+def cold_start_ms(samples: int = COLD_START_SAMPLES) -> float:
+    """Median time from spawn to a /health answer over separate launches."""
+    times = []
+    for _ in range(samples):
+        with tempfile.TemporaryDirectory() as tmp:
+            port = free_port()
+            env = {**os.environ, "CODELENS_INDEX_PATH": os.path.join(tmp, "idx"),
+                   "OLLAMA_HOST": "http://127.0.0.1:9"}
+            t0 = time.perf_counter()
+            proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "backend.main:app",
+                                     "--host", "127.0.0.1", "--port", str(port)],
+                                    cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            try:
+                wait_health(port)
+                times.append((time.perf_counter() - t0) * 1000)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+    return round(statistics.median(times), 1)
+
+
 def backend_metrics() -> dict:
     import psutil
-    out = {}
+    out = {"cold_start_ms": cold_start_ms()}
     with tempfile.TemporaryDirectory() as tmp:
         repo = os.path.join(tmp, "repo")
         make_repo(repo)
         port = free_port()
         env = {**os.environ, "CODELENS_INDEX_PATH": os.path.join(tmp, "idx"),
                "OLLAMA_HOST": "http://127.0.0.1:9"}  # unreachable on purpose: keyword mode
-        t0 = time.perf_counter()
         proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "backend.main:app",
                                  "--host", "127.0.0.1", "--port", str(port)],
                                 cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             wait_health(port)
-            out["cold_start_ms"] = round((time.perf_counter() - t0) * 1000, 1)
             ps = psutil.Process(proc.pid)
             time.sleep(0.5)
             out["rss_idle_mb"] = round(ps.memory_info().rss / 1048576, 1)
@@ -195,22 +226,35 @@ def main(argv=None) -> int:
     with open(BUDGETS, encoding="utf-8") as fh:
         budgets = json.load(fh)
     tol = budgets.get("tolerance", TOLERANCE)
-    failed = False
-    rows = []
-    for key, base in budgets["baseline"].items():
-        now = metrics.get(key)
+
+    def limit_for(key: str, base: float) -> float:
         slack = next((v for suffix, v in SLACK.items() if key.endswith(suffix)), 0.0)
-        limit = base * (1 + tol) + slack
-        ok = now is not None and now <= limit
-        failed |= not ok
-        rows.append((key, base, now, limit, ok))
+        return base * (1 + tol) + slack
+
+    def over(ms: dict) -> list:
+        return [k for k, base in budgets["baseline"].items()
+                if ms.get(k) is None or ms[k] > limit_for(k, base)]
+
+    first_over = over(metrics)
+    second = None
+    if first_over:
+        # Measure again: only a metric over budget twice is a regression.
+        second = measure()
+    failed_keys = [k for k in first_over if k in over(second)] if second else []
+    failed = bool(failed_keys)
+
     if args.json:
-        print(json.dumps({"machine": machine, "metrics": metrics, "ok": not failed}, indent=2))
+        print(json.dumps({"machine": machine, "metrics": metrics, "remeasured": second,
+                          "failed": failed_keys, "ok": not failed}, indent=2))
     else:
         print(f"Baseline: {budgets['machine']}\nThis run: {machine}\n")
-        print(f"{'metric':18} {'baseline':>10} {'now':>10} {'limit':>10}")
-        for key, base, now, limit, ok in rows:
-            print(f"{key:18} {base:>10} {now:>10} {limit:>10.1f}  {'ok' if ok else 'OVER BUDGET'}")
+        print(f"{'metric':18} {'baseline':>10} {'now':>10} {'again':>10} {'limit':>10}")
+        for key, base in budgets["baseline"].items():
+            again = second.get(key) if second else None
+            verdict = "OVER BUDGET" if key in failed_keys else (
+                "ok (noise: within budget on re-measure)" if key in first_over else "ok")
+            print(f"{key:18} {base:>10} {metrics.get(key)!s:>10} {again if again is not None else '-':>10} "
+                  f"{limit_for(key, base):>10.1f}  {verdict}")
     return 1 if failed else 0
 
 
