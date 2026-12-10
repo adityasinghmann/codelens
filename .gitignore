@@ -27,3 +27,6 @@ __pycache__/
 # Demo and benchmark outputs
 demo/out/
 site/
+
+# Docs build: media is copied into docs/assets by the docs workflow
+docs/assets/

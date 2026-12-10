@@ -1,0 +1,46 @@
+site_name: CodeLens
+site_description: Local hybrid code search for VS Code - by meaning and by name, fully offline.
+site_url: https://adityasinghmann.github.io/codelens/
+repo_url: https://github.com/adityasinghmann/codelens
+repo_name: adityasinghmann/codelens
+edit_uri: edit/main/docs/
+copyright: MIT licensed · no telemetry
+
+theme:
+  name: material
+  logo: assets/icon.svg
+  favicon: assets/icon.png
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      toggle: { icon: material/weather-sunny, name: Light mode }
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      toggle: { icon: material/weather-night, name: Dark mode }
+  features: [navigation.sections, navigation.top, content.code.copy, search.highlight]
+
+markdown_extensions:
+  - admonition
+  - tables
+  - attr_list
+  - md_in_html
+  - toc: { permalink: true }
+  - pymdownx.superfences
+  - pymdownx.details
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - Install: install.md
+  - Usage & query syntax: usage.md
+  - Configuration: configuration.md
+  - Architecture: architecture.md
+  - HTTP API: api.md
+  - Evaluation & performance: evaluation.md
+  - Troubleshooting: troubleshooting.md
+  - FAQ: faq.md
+  - Privacy: privacy.md
+  - Releasing: RELEASING.md

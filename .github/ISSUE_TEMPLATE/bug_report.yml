@@ -1,0 +1,47 @@
+name: Bug report
+description: Something does not work as described
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The quickest way to fill this in is the
+        **CodeLens: Report Issue** command - it adds versions and index counts
+        (never code, paths or queries). **CodeLens: Doctor** often finds the cause.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Doctor output
+      description: Paste the output of "CodeLens: Doctor".
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant lines from "CodeLens: Show Logs". Remove anything private.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: CodeLens version
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [Windows, macOS, Linux, "Remote (SSH / WSL / container / Codespaces)"]
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Search mode shown in the status bar
+      options: [hybrid, keyword, "backend offline"]
