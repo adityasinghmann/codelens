@@ -144,7 +144,8 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
      * `seq` is echoed back so the webview can drop out-of-order responses.
      */
     public async runQuery(text: string, seq: number | undefined, live: boolean, explain: boolean,
-                          mode: Mode, exclude?: { file_path: string; start_line: number }) {
+                          mode: Mode, exclude?: { file_path: string; start_line: number },
+                          highlight = true) {
         const folders = currentTargets();
         if (!folders.length) {
             this.post({ type: 'error', seq, message: 'Open a folder to search it.' });
@@ -180,7 +181,9 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
             const first = ok[0].data;
             this.post({
                 type: 'results', seq, results: results.slice(0, topK),
-                terms: first.terms, filters: first.filters, mode: first.mode,
+                // A whole code chunk as the query (Find Similar) would mark
+                // nearly every token, so it highlights nothing.
+                terms: highlight ? first.terms : [], filters: first.filters, mode: first.mode,
                 warnings: Array.from(new Set(ok.flatMap((r) => r.data.warnings))),
                 query_ms: Math.max(...ok.map((r) => r.data.query_ms)),
                 explain_text: first.explain_text,
@@ -201,7 +204,8 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
             if (health.mode !== 'hybrid') { mode = 'keyword'; }
         } catch { mode = 'keyword'; }
         await this.runQuery(text, Number.isFinite(seq) ? seq : undefined, false, false, mode,
-            source?.file_path ? { file_path: source.file_path, start_line: Number(source.start_line) } : undefined);
+            source?.file_path ? { file_path: source.file_path, start_line: Number(source.start_line) } : undefined,
+            false);
     }
 
     private async explainResult(id: number, r: QueryResult, question?: string) {
