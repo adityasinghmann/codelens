@@ -1,0 +1,11 @@
+{
+  "machine": "Linux x86_64, 2 CPUs, Python 3.13.18",
+  "tolerance": 0.2,
+  "baseline": {
+    "cold_start_ms": 470.5,
+    "rss_idle_mb": 80.1,
+    "rss_indexing_mb": 101.9,
+    "reindex_edit_ms": 1.9,
+    "query_p95_ms": 92.6
+  }
+}

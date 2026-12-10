@@ -4,6 +4,10 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   python:
@@ -13,7 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.10", "3.12"]
+        include:
+          - os: macos-latest
+            python-version: "3.12"
 
     steps:
       - uses: actions/checkout@v4
@@ -30,9 +37,38 @@ jobs:
           python -m pip install -e ".[dev]"
 
       # No test requires a running Ollama or any network access: embedding is
-      # monkeypatched throughout.
-      - name: Run test suite
+      # replaced by deterministic stand-ins throughout. Every store test runs
+      # against both vector backends (numpy and sqlite-vec); the sqlite-vec
+      # half skips where the extension cannot be loaded.
+      - name: Run test suite (includes the retrieval-quality floor)
         run: python -m pytest -q
+
+      - name: Retrieval evaluation report
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: python -m tests.eval.run
+
+  budgets:
+    name: Performance budgets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install -e ".[dev]"
+      # Fails when cold start, single-file re-index, p95 hybrid query latency
+      # or backend memory is more than 20% (plus a small absolute slack) worse
+      # than perf/budgets.json.
+      - name: Check budgets
+        run: python -m scripts.perf_budget
+      - name: Machine-readable result
+        if: always()
+        run: python -m scripts.perf_budget --json || true
 
   extension:
     name: Extension build and tests
@@ -55,12 +91,23 @@ jobs:
       - name: Run Jest tests
         run: npx jest --ci
 
-      - name: Verify the backend is packaged into the .vsix
+      - name: Package and verify the .vsix contents
         run: |
           npx tsc -p ./
-          npx vsce package --allow-missing-repository --skip-license --out codelens.vsix
+          npx vsce package --out codelens.vsix
           unzip -o -q codelens.vsix -d unpacked
           test -f unpacked/extension/backend/main.py
+          test -f unpacked/extension/backend/text.py
           test -f unpacked/extension/requirements.txt
           test -f unpacked/extension/extension/media/panel.html
-          echo "backend, requirements and webview all present in the .vsix"
+          test -f unpacked/extension/extension/media/panel.js
+          test -f unpacked/extension/media/icon.png
+          test -d unpacked/extension/node_modules/axios
+          ! ls unpacked/extension/tests 2>/dev/null
+          ! ls unpacked/extension/demo 2>/dev/null
+          echo "backend, webview, icon and runtime dependencies present; tests and demo excluded"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codelens-vsix
+          path: codelens.vsix
