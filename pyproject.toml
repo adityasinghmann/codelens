@@ -1,6 +1,6 @@
 [project]
 name = "codelens-backend"
-version = "0.2.0"
+version = "0.5.0"
 description = "Offline semantic code search: tree-sitter chunking, local Ollama embeddings, SQLite vector store"
 requires-python = ">=3.10"
 dependencies = [

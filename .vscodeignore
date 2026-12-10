@@ -53,3 +53,11 @@ media/demo.mp4
 .pytest_cache/**
 dist/extension/test/**
 tests/**
+media/demo.gif
+media/icon.svg
+.codelensignore
+CHANGELOG.md
+CONTRIBUTING.md
+CODE_OF_CONDUCT.md
+SECURITY.md
+perf/**

@@ -111,3 +111,34 @@ jobs:
         with:
           name: codelens-vsix
           path: codelens.vsix
+
+  smoke:
+    name: Clean-machine smoke test (${{ matrix.os }})
+    needs: extension
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: codelens-vsix
+      - run: npm ci
+      # Installs the packaged .vsix into a fresh VS Code, opens
+      # demo/sample-repo, waits for the backend to provision its own venv,
+      # indexes WITHOUT Ollama and runs three keyword queries.
+      - name: Smoke test (Linux, under a virtual display)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a node extension/test/smoke/run.js codelens.vsix
+      - name: Smoke test
+        if: runner.os != 'Linux'
+        run: node extension/test/smoke/run.js codelens.vsix
