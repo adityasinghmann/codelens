@@ -13,6 +13,11 @@ updates:
     directory: "/"
     schedule: { interval: weekly }
     open-pull-requests-limit: 5
+    ignore:
+      # ts-jest 29 supports TypeScript ">=4.3 <7"; a TypeScript 7 bump makes
+      # `npm ci` fail with ERESOLVE. Lift this once ts-jest supports 7.
+      - dependency-name: "typescript"
+        versions: [">=7"]
     groups:
       dev-dependencies:
         dependency-type: development
