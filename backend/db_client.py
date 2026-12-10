@@ -919,6 +919,96 @@ class _WriteTx:
         return False
 
 
+def sqlite_vec_available() -> bool:
+    """
+    Whether the sqlite-vec extension can actually be loaded here.
+
+    Importing the wheel is not enough: some Python builds (notably the macOS
+    system Python) compile sqlite3 without extension loading.
+    """
+    if sqlite_vec is None:
+        return False
+    try:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            conn.enable_load_extension(False)
+            conn.execute("SELECT vec_version()").fetchone()
+        finally:
+            conn.close()
+        return True
+    except Exception as e:  # AttributeError, OperationalError, ...
+        logger.info("sqlite-vec unavailable (%s); using numpy for vector search", e)
+        return False
+
+
+class SqliteVecStore(LocalVectorStore):
+    """
+    The same store, with cosine similarity computed inside SQLite by
+    sqlite-vec's vec_distance_cosine() instead of in numpy.
+
+    Still EXACT, exhaustive search: every candidate row is scored. sqlite-vec
+    also offers a vec0 virtual table with its own KNN; it is not used here,
+    because KNN-then-filter loses results whenever a filter excludes some of
+    the k nearest, and the filters must apply before ranking. Computing the
+    distance in the same SELECT as the WHERE clause gets that for free.
+
+    What this buys over numpy: the embeddings never cross into Python, and
+    top-k is an ORDER BY ... LIMIT in C. Whether that is faster is measured,
+    not assumed - see scripts/benchmark_search.py and the README.
+    """
+
+    vector_backend = "sqlite-vec"
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = super()._conn()
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        return conn
+
+    def _cosine(self, conn: sqlite3.Connection, query_vec: np.ndarray, where: str,
+                params: List[Any]) -> Tuple[List[str], np.ndarray]:
+        rows = conn.execute(
+            f"SELECT c.chunk_id, 1.0 - vec_distance_cosine(c.embedding, ?) FROM chunks c "
+            f"WHERE {where} AND c.embedding IS NOT NULL AND length(c.embedding) = ?",
+            [query_vec.tobytes(), *params, len(query_vec) * 4],
+        ).fetchall()
+        rows = [r for r in rows if r[1] is not None]
+        return [r[0] for r in rows], np.asarray([r[1] for r in rows], dtype=np.float32)
+
+    def vector_search(self, embedding: Sequence[float], repo_id: str, k: int,
+                      filters: Optional[SearchFilters] = None) -> List[Tuple[str, float]]:
+        query_vec = self._unit(embedding)
+        if query_vec is None or k <= 0:
+            return []
+        clause, params = filter_sql(filters)
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT c.chunk_id, vec_distance_cosine(c.embedding, ?) AS d FROM chunks c "
+                f"WHERE c.repo_id = ? AND {clause} AND c.embedding IS NOT NULL "
+                f"AND length(c.embedding) = ? AND d IS NOT NULL "
+                f"ORDER BY d ASC LIMIT ?",
+                [query_vec.tobytes(), repo_id, *params, len(query_vec) * 4, k],
+            ).fetchall()
+        return [(r[0], 1.0 - float(r[1])) for r in rows]
+
+
+def make_store(path: Optional[str] = None, backend: Optional[str] = None) -> VectorStore:
+    """
+    Build the configured store. backend is "auto" (sqlite-vec when it loads,
+    else numpy), "sqlite-vec" or "numpy"; default from CODELENS_VECTOR_BACKEND.
+    """
+    choice = (backend or Settings.VECTOR_BACKEND).lower()
+    if choice in ("auto", "sqlite-vec") and sqlite_vec_available():
+        return SqliteVecStore(path)
+    if choice == "sqlite-vec":
+        logger.warning("CODELENS_VECTOR_BACKEND=sqlite-vec but the extension cannot be "
+                       "loaded; falling back to numpy")
+    return LocalVectorStore(path)
+
+
 # Singleton - one store per process.
 _db_instance: Optional[VectorStore] = None
 
@@ -926,7 +1016,7 @@ _db_instance: Optional[VectorStore] = None
 def get_db() -> VectorStore:
     global _db_instance
     if _db_instance is None:
-        _db_instance = LocalVectorStore()
+        _db_instance = make_store()
     return _db_instance
 
 

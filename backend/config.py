@@ -49,3 +49,8 @@ class Settings:
     # How long a write waits for a competing writer before giving up with a
     # clear IndexBusyError instead of a bare "database is locked".
     DB_BUSY_TIMEOUT_S: float = float(os.getenv("CODELENS_DB_BUSY_TIMEOUT", "10"))
+
+    # How vector similarity is computed: "auto" uses sqlite-vec when the
+    # extension loads and numpy otherwise; "numpy" or "sqlite-vec" force one.
+    # Both are exact. See backend/db_client.py.
+    VECTOR_BACKEND: str = os.getenv("CODELENS_VECTOR_BACKEND", "auto")

@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from backend import db_client
 from backend.config import Settings
-from backend.db_client import LocalVectorStore
+from backend.db_client import LocalVectorStore, SqliteVecStore, sqlite_vec_available
 
 
 #: Width of the fake embedding vectors. Deliberately not 768, so a test that
@@ -42,11 +42,24 @@ def index_dir(tmp_path):
     return str(path)
 
 
-@pytest.fixture
-def store(index_dir, monkeypatch):
-    """A LocalVectorStore on a temp directory, installed as the singleton."""
+_HAS_SQLITE_VEC = sqlite_vec_available()
+
+#: Every test that uses the store runs against BOTH vector backends. They
+#: share all storage code and differ only in where cosine is computed, so any
+#: behavioural difference between them is a bug.
+STORE_BACKENDS = [
+    pytest.param("numpy", id="numpy"),
+    pytest.param("sqlite-vec", id="sqlite-vec", marks=pytest.mark.skipif(
+        not _HAS_SQLITE_VEC, reason="sqlite-vec extension cannot be loaded here")),
+]
+
+
+@pytest.fixture(params=STORE_BACKENDS)
+def store(request, index_dir, monkeypatch):
+    """A store on a temp directory, installed as the singleton."""
     monkeypatch.setattr(Settings, "INDEX_PATH", index_dir)
-    instance = LocalVectorStore(path=index_dir)
+    cls = SqliteVecStore if request.param == "sqlite-vec" else LocalVectorStore
+    instance = cls(path=index_dir)
     monkeypatch.setattr(db_client, "_db_instance", instance)
     yield instance
     monkeypatch.setattr(db_client, "_db_instance", None)

@@ -23,4 +23,7 @@ watchdog>=4.0.0
 pathspec>=0.12
 rich>=13.7.1
 numpy>=1.26.0
+# Optional at runtime: exact cosine inside SQLite. CodeLens falls back to
+# numpy when the extension cannot be loaded (see backend/db_client.py).
+sqlite-vec>=0.1.6
 python-dotenv>=1.0.1
