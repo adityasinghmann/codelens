@@ -6,7 +6,7 @@
 #   docker run --rm -p 127.0.0.1:8000:8000 -v "$PWD:/repos/me:ro" codelens
 #   curl -X POST 127.0.0.1:8000/index -H 'Content-Type: application/json' \
 #        -d '{"repo_path": "/repos/me"}'
-FROM python:3.12-slim AS base
+FROM python:3.13-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
     CODELENS_INDEX_PATH=/data/index \
