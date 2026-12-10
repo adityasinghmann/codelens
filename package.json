@@ -370,16 +370,16 @@
     "test:smoke": "node ./extension/test/smoke/run.js"
   },
   "devDependencies": {
-    "@types/jest": "^29.5.14",
-    "@types/node": "18.x",
-    "@types/vscode": "^1.86.0",
+    "@types/jest": "^30.0.0",
+    "@types/node": "26.x",
+    "@types/vscode": "^1.146.0",
     "@vscode/test-electron": "^3.1.0",
-    "@vscode/vsce": "^3.0.0",
-    "jest": "^29.7.0",
-    "jest-environment-jsdom": "^29.7.0",
+    "@vscode/vsce": "^4.1.1",
+    "jest": "^30.5.2",
+    "jest-environment-jsdom": "^30.5.2",
     "playwright-core": "^1.65.2",
-    "ts-jest": "^29.4.12",
-    "typescript": "^5.3.3"
+    "ts-jest": "^29.4.15",
+    "typescript": "^7.0.2"
   },
   "dependencies": {
     "axios": "^1.6.8"
