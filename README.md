@@ -272,6 +272,13 @@ Recall@5 0.955 but trails keyword-only at Recall@1 (0.682 vs 0.773).
 | keyword top-40, FTS5 | 23.8 ms |
 | hybrid top-8, end to end | 79.6 ms |
 
+**Scaling** — hybrid top-8 p95 is 27 ms at 5,000 chunks, 95 ms at 20,000 and
+224 ms at 50,000; at 50,000 sqlite-vec cuts semantic p95 by 48–58% against
+numpy. **Parsing** — `python -m scripts.benchmark_parse`: ~1,580 files/s
+(~159k lines/s) through tree-sitter chunking. **On a 15 W laptop** (Ryzen 5
+7530U) all 410 Python tests pass on Python 3.10, and hybrid p95 stays under
+85 ms up to 5,000 chunks.
+
 **Budgets** — `python -m scripts.perf_budget` (CI fails at +20%), baselines
 recorded on the GitHub Actions Ubuntu runner: backend cold start 723 ms, idle
 memory 86 MB, peak while indexing 200 files 108 MB, re-index of one edited file
@@ -325,6 +332,7 @@ python -m pytest -q          # 400+ runs: every store test against numpy AND sql
 npx jest                     # extension: webview XSS, lifecycle, SSE, paths, multi-root, Doctor
 python -m tests.eval.run     # retrieval quality (add --corpus demo, --embedder ollama)
 python -m scripts.benchmark_search
+python -m scripts.benchmark_parse  # tree-sitter parsing throughput
 python -m scripts.perf_budget
 npm run demo                 # regenerate the video, GIFs and screenshots
 ```
