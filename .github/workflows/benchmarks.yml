@@ -1,0 +1,125 @@
+name: Benchmarks
+
+# The measurements published in docs/evaluation.md that are too slow, or need
+# too much download, for every push: retrieval quality with a REAL embedding
+# model, latency at several index sizes, real repositories, and coverage.
+# Results appear in the run summary and as notices on the run.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["bench/**"]
+  schedule:
+    - cron: "17 4 1 * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
+# An explicit bash adds `-o pipefail`, so a failing benchmark fails its step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  retrieval:
+    name: Retrieval quality (nomic-embed-text via Ollama)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -e ".[dev]"
+      - name: Start Ollama and pull the embedding model
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          curl -fs --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:11434/api/version
+          ollama pull nomic-embed-text
+      - name: Evaluate (demo corpus)
+        run: python -m tests.eval.run --embedder ollama --corpus demo --misses | python -m scripts.ci_report "Retrieval, demo corpus"
+      - name: Evaluate (repo corpus)
+        run: python -m tests.eval.run --embedder ollama --corpus repo --sweep --misses | python -m scripts.ci_report "Retrieval, repo corpus"
+
+  latency:
+    name: Search latency (${{ matrix.chunks }} chunks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        chunks: [5000, 20000, 50000]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -e ".[dev]"
+      - name: Two runs of 100 queries
+        run: |
+          for i in 1 2; do python -m scripts.benchmark_search --chunks ${{ matrix.chunks }} --queries 100; done \
+            | python -m scripts.ci_report "Latency, ${{ matrix.chunks }} chunks"
+
+  repositories:
+    name: Index ${{ matrix.repo }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pinned tags, so a later run measures the same source.
+        include:
+          - { repo: django/django, ref: "5.1" }
+          - { repo: microsoft/TypeScript, ref: "v5.6.2" }
+          - { repo: python/cpython, ref: "v3.13.0" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+          path: target
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -e ".[dev]"
+      - name: Index and search
+        run: python -m scripts.benchmark_repo target | python -m scripts.ci_report "${{ matrix.repo }} ${{ matrix.ref }}"
+
+  coverage:
+    name: Coverage and parsing throughput
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -e ".[dev]" pytest-cov
+          npm ci
+      - name: Backend
+        run: python -m pytest -q --cov=backend --cov-branch --cov-report=term | tail -25 | python -m scripts.ci_report "Backend tests and coverage"
+      - name: Extension
+        run: npx jest --ci --coverage --collectCoverageFrom='extension/src/**/*.ts' 2>&1 | tail -40 | python -m scripts.ci_report "Extension tests and coverage"
+      - name: Parsing
+        run: python -m scripts.benchmark_parse | python -m scripts.ci_report "Parsing throughput"
