@@ -267,23 +267,23 @@ Ollama, on a GitHub Actions runner), over two sets of labelled queries:
 > lexical stand-in, because the per-push CI has no model.
 
 **Real repositories** — `python -m scripts.benchmark_repo`, keyword index, 4-CPU
-GitHub runner:
+GitHub runners, the slower of two runs:
 
 | repository | files | lines | chunks | first index | nothing changed | peak memory |
 |---|---|---|---|---|---|---|
-| Django 5.1 | 3,498 | 636 k | 37,100 | 37.5 s | 3.8 s | 86 MB |
+| Django 5.1 | 3,498 | 636 k | 37,100 | 44.4 s | 3.8 s | 86 MB |
 | CPython 3.13.0 | 3,868 | 2.2 M | 99,380 | 61.3 s | 4.0 s | 207 MB |
-| TypeScript 5.6.2 | 43,722 | 3.7 M | 182,743 | 280.7 s | 33.3 s | 171 MB |
+| TypeScript 5.6.2 | 43,722 | 3.7 M | 182,743 | 459.8 s | 47.1 s | 171 MB |
 
 In each, 200 sampled symbols searched by exact name all came back first.
 
 **Latency** — hybrid top-8 p95 with 768-dimension vectors, 100 queries, worst of
-four runs on GitHub runners: 37 ms at 5,000 chunks, 112 ms at 20,000, 294 ms at
-50,000. At 50,000 chunks sqlite-vec halves semantic p95 against numpy (47–51%
+six runs on GitHub runners: 37 ms at 5,000 chunks, 131 ms at 20,000, 294 ms at
+50,000. At 50,000 chunks sqlite-vec halves semantic p95 against numpy (47–55%
 lower).
 
 **Parsing** — `python -m scripts.benchmark_parse`: 1,100–1,580 files/s
-(114–159k lines/s) through tree-sitter chunking, depending on the machine. **On a 15 W laptop** (Ryzen 5
+(114–164k lines/s) through tree-sitter chunking, depending on the machine. **On a 15 W laptop** (Ryzen 5
 7530U) all 410 Python tests pass on Python 3.10, and hybrid p95 stays under
 85 ms up to 5,000 chunks.
 
@@ -357,7 +357,7 @@ demo repository without Ollama and checks three queries.
 
 Current, real, and worth knowing before relying on this:
 
-- **Vector search is exhaustive.** Linear in corpus size: 45–70 ms per
+- **Vector search is exhaustive.** Linear in corpus size: 45–80 ms per
   semantic query over 20,000 chunks on a GitHub runner. There is no ANN index.
 - **The first semantic index is slow** — one Ollama round-trip per chunk,
   bounded to 4 at a time. Keyword search is available immediately.

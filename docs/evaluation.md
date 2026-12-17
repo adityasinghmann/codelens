@@ -67,7 +67,8 @@ above reverses that.
 **Constants.** A sweep (`--sweep`, hash embedder) over RRF k ∈ {10, 30, 60, 100}
 and the exact-symbol bonus ∈ {0, 0.01, 0.05}: promoting exact names is worth R@1
 0.545 → 0.682 on the repo corpus at k = 60; with it on, k changes MRR by at most
-0.004, so the standard k = 60 stays.
+0.004, so the standard k = 60 stays. With `nomic-embed-text` the promotion is worth
+0.773 → 0.818, and k then makes no difference.
 
 **CI floors** (`tests/test_eval_guard.py`): repo hybrid R@5 ≥ 0.90 and MRR ≥
 0.75; every exact-symbol query ranked first; no filtered query loses its answer;
@@ -76,31 +77,32 @@ hybrid within one query of the better half; every demo query found (R@5 ≥ 0.95
 ## Latency
 
 `python -m scripts.benchmark_search --queries 100`, 768 dimensions, p95, the worst
-of four runs (two on each of two GitHub runners: Linux x86_64, 4 CPUs, Python
-3.13). Runners differ, so the same measurement varied by up to 65% between them:
+of six runs (two on each of three GitHub runners: Linux x86_64, 4 CPUs, Python
+3.13). Runners differ, so the same measurement varied by up to about 2x between them:
 
 | chunks | keyword top-40 (FTS5) | semantic top-8 (numpy) | semantic top-8 (sqlite-vec) | hybrid top-8 (sqlite-vec) |
 |---|---|---|---|---|
 | 5,000 | 13.9 ms | 34.2 ms | 19.9 ms | 36.8 ms |
-| 20,000 | 37.2 ms | 158.2 ms | 69.3 ms | 111.9 ms |
+| 20,000 | 46.3 ms | 168.3 ms | 80.0 ms | 131.3 ms |
 | 50,000 | 105.0 ms | 357.9 ms | 188.2 ms | 294.1 ms |
 
-Both backends are exact. sqlite-vec is faster at every size - 47-51% lower p95 at
+Both backends are exact. sqlite-vec is faster at every size - 47-55% lower p95 at
 50,000 chunks, comparing within each run - which is why `auto` prefers it.
 
 ## Real repositories
 
 `python -m scripts.benchmark_repo PATH` runs the backend's indexing steps over a
 real checkout, keyword-only (embedding cost belongs to the model and its machine).
-Pinned tags, one run each, Linux x86_64, 4 CPUs, Python 3.13:
+Pinned tags, the slower of two runs for each column, Linux x86_64, 4 CPUs, Python 3.13:
 
 | repository | files | lines | chunks | first index | unchanged pass | peak memory | index on disk | exact-name search p95 |
 |---|---|---|---|---|---|---|---|---|
-| Django 5.1 | 3,498 | 636,019 | 37,100 | 37.5 s | 3.8 s | 85.7 MB | 70.0 MB | 52.7 ms |
+| Django 5.1 | 3,498 | 636,019 | 37,100 | 44.4 s | 3.8 s | 85.7 MB | 70.0 MB | 53.9 ms |
 | CPython 3.13.0 | 3,868 | 2,207,942 | 99,380 | 61.3 s | 4.0 s | 206.7 MB | 194.6 MB | 122.8 ms |
-| TypeScript 5.6.2 | 43,722 | 3,744,664 | 182,743 | 280.7 s | 33.3 s | 171.0 MB | 341.1 MB | 180.1 ms |
+| TypeScript 5.6.2 | 43,722 | 3,744,664 | 182,743 | 459.8 s | 47.1 s | 171.0 MB | 341.1 MB | 226.7 ms |
 
-An earlier run indexed Django in 17.9 s: runner speed matters more than any digit here.
+Runner speed matters more than any digit here: TypeScript took 280.7 s on the faster
+runner, and an earlier run indexed Django in 17.9 s.
 
 Two changes came out of this benchmark. The unchanged pass over CPython took 24.0 s
 when every file was parsed again; skipping files whose hash is current brought it to
@@ -120,7 +122,7 @@ tree-sitter parse and symbol chunking, no embedding - over this repository's
 
 | machine | files/s | lines/s | chunks/s |
 |---|---|---|---|
-| GitHub runner, 4 CPUs, Python 3.13 (159 files, 959 chunks) | 1,099 | 113,796 | 6,630 |
+| GitHub runner, 4 CPUs, Python 3.13 (159 files, 959 chunks) | 1,099-1,571 | 113,796-164,083 | 6,630-9,574 |
 | Linux x86_64, 2 CPUs, Python 3.13 | 1,578 | 158,534 | 9,279 |
 | 15 W laptop (Ryzen 5 7530U), Python 3.10 | 782 | 78,512 | 4,595 |
 
