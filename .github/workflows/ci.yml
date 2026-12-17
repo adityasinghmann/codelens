@@ -1,10 +1,10 @@
 name: CI
 
 on:
-  # Branches are tested through their pull request. Running both events tested
+  # Other branches are tested through their pull request: running both events tested
   # every commit twice, and the duplicate macOS jobs timed out in the queue.
   push:
-    branches: [main]
+    branches: [main, "bench/**"]
   pull_request:
   workflow_call:
 
