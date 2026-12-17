@@ -1,7 +1,7 @@
 # Contributing to CodeLens
 
 Thanks for helping. This file is the short version; the
-[architecture page](https://adityasinghmann.github.io/codelens/architecture/) explains how the pieces fit.
+[architecture page](docs/architecture.md) explains how the pieces fit.
 
 ## Set up
 

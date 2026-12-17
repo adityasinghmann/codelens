@@ -2,17 +2,22 @@
 
 ## Requirements
 
-- **VS Code 1.86+** (or VSCodium, Cursor — via Open VSX)
+- **VS Code 1.86+** (or VSCodium, Cursor)
 - **Python 3.10+** on `PATH`, or set `codelens.pythonPath`
 - **Optional: [Ollama](https://ollama.com)** for semantic search and Explain
 
 ## Install the extension
 
-- **Marketplace:** search for *CodeLens — Local Hybrid Code Search* in the
-  Extensions view, or `code --install-extension adityasinghmann.codelens`.
-- **Open VSX:** `adityasinghmann/codelens`.
-- **.vsix:** download from [Releases](https://github.com/adityasinghmann/codelens/releases),
-  then *Extensions → ⋯ → Install from VSIX…*
+Build the `.vsix` from source (Node 20+):
+
+```bash
+git clone https://github.com/adityasinghmann/codelens.git && cd codelens
+npm ci && npx vsce package --out codelens.vsix
+code --install-extension codelens.vsix
+```
+
+or use *Extensions → ⋯ → Install from VSIX…* for the last step. The extension is
+not on the VS Code Marketplace or Open VSX yet.
 
 On first start CodeLens creates a private virtual environment in VS Code's
 storage and installs its backend's dependencies there (one or two minutes,

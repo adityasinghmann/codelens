@@ -8,6 +8,23 @@ keeps them in step.
 
 ## [Unreleased]
 
+### Added
+- **Benchmarks workflow** (`.github/workflows/benchmarks.yml`): retrieval quality
+  with a real embedding model, latency at three index sizes, three pinned
+  open-source repositories, and coverage, all on GitHub runners.
+- `python -m scripts.benchmark_repo PATH` indexes and searches a real checkout.
+
+### Changed
+- Re-indexing skips files whose content has not changed without parsing them.
+- CI tests a branch through its pull request instead of testing every commit twice.
+
+### Fixed
+- A file deleted while nothing was watching stayed searchable forever. A completed
+  index pass now removes it.
+- Searching for an exact name ranks the spelling that was typed first: `_flush`
+  used to return `flush`.
+- Watcher tests failed at random on loaded Windows runners.
+
 ## [0.5.0] - 2026-12-10
 
 ### Added

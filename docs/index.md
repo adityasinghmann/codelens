@@ -14,8 +14,7 @@ Type what the code *does*, or part of its name. CodeLens finds the function,
 across Python, TypeScript, Go, Rust, Java, C/C++ and CUDA, and jumps you there.
 No account, no telemetry, no code leaving your machine.
 
-[Install from the Marketplace](https://marketplace.visualstudio.com/items?itemName=adityasinghmann.codelens){ .md-button .md-button--primary }
-[Open VSX](https://open-vsx.org/extension/adityasinghmann/codelens){ .md-button }
+[Install](install.md){ .md-button .md-button--primary }
 [Download the .vsix](https://github.com/adityasinghmann/codelens/releases/latest){ .md-button }
 
 <video src="assets/demo.mp4" controls muted playsinline width="100%"></video>

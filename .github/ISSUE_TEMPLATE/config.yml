@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/adityasinghmann/codelens/security/advisories/new
     about: Report privately - please do not open a public issue.
   - name: Documentation
-    url: https://adityasinghmann.github.io/codelens/
+    url: https://github.com/adityasinghmann/codelens/tree/main/docs
     about: Install, usage, query syntax, troubleshooting.

@@ -7,15 +7,12 @@
 ### Search your code by meaning and by name — locally
 
 [![CI](https://github.com/adityasinghmann/codelens/actions/workflows/ci.yml/badge.svg)](https://github.com/adityasinghmann/codelens/actions/workflows/ci.yml)
-[![VS Code Marketplace](https://img.shields.io/visual-studio-marketplace/v/adityasinghmann.codelens?label=Marketplace)](https://marketplace.visualstudio.com/items?itemName=adityasinghmann.codelens)
-[![Installs](https://img.shields.io/visual-studio-marketplace/i/adityasinghmann.codelens)](https://marketplace.visualstudio.com/items?itemName=adityasinghmann.codelens)
-[![Open VSX](https://img.shields.io/open-vsx/v/adityasinghmann/codelens?label=Open%20VSX)](https://open-vsx.org/extension/adityasinghmann/codelens)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 **Ask a question in plain English, or type part of a name. Get the function. Jump to the line.**
 No account, no API keys, no telemetry, no code leaving the machine.
 
-[Try it](#try-it-in-60-seconds) · [How it works](#architecture) · [Evaluation](#measured-not-claimed) · [Limitations](#limitations) · [Docs](https://adityasinghmann.github.io/codelens/)
+[Try it](#try-it-in-60-seconds) · [How it works](#architecture) · [Evaluation](#measured-not-claimed) · [Limitations](#limitations) · [Docs](docs/index.md)
 
 <img src="media/demo.gif" width="860" alt="CodeLens demo">
 
@@ -48,10 +45,14 @@ only other address it talks to is your Ollama (default `localhost:11434`).
 
 ## Try it in 60 seconds
 
-1. Install from the [Marketplace](https://marketplace.visualstudio.com/items?itemName=adityasinghmann.codelens),
-   [Open VSX](https://open-vsx.org/extension/adityasinghmann/codelens) or a
-   [release `.vsix`](https://github.com/adityasinghmann/codelens/releases). You need Python 3.10+.
-2. Clone this repository and open `demo/sample-repo` in VS Code.
+1. Build and install the extension. You need Node 20+, Python 3.10+ and the
+   `code` command on your `PATH`:
+   ```bash
+   git clone https://github.com/adityasinghmann/codelens.git && cd codelens
+   npm ci && npx vsce package --out codelens.vsix
+   code --install-extension codelens.vsix
+   ```
+2. Open `demo/sample-repo` in VS Code.
 3. Run **CodeLens: Index Workspace**. The first start builds a private Python
    environment (a minute or two, once).
 4. Search: `where do we retry failed requests` · `validateToken` ·
@@ -70,7 +71,7 @@ Or open it with no install at all:
 - **Hybrid search** with a badge on every result saying how it was found
   (`semantic`, `keyword`, `both`) and its cosine similarity when there is one.
 - **Query syntax:** `in:src`, `-in:tests`, `lang:py`, `kind:function`; filter
-  pills; filter-only queries list symbols. [Full syntax →](https://adityasinghmann.github.io/codelens/usage/)
+  pills; filter-only queries list symbols. [Full syntax →](docs/usage.md)
 - **Search as you type** with stale-response dropping; Quick Pick search too.
 - **Explain Selection** and **Find Similar Code** (Explain needs Ollama).
 - **Suggestions** built from your repository's own symbols.
@@ -164,7 +165,8 @@ opposite. Cosine similarity and BM25 live on unrelated scales (BM25 is
 unbounded and corpus-dependent), so a weighted sum would need tuning per
 repository to mean anything. RRF uses only ranks: score = Σ 1/(60 + rank) over
 both lists. An exact symbol-name match gets +0.05, which beats first place in
-both lists (2/61 ≈ 0.033). The approach follows Nikhil Mourya's
+both lists (2/61 ≈ 0.033), and the spelling that was typed gets a further
++0.035, so `_flush` is not answered with `flush`. The approach follows Nikhil Mourya's
 [CodeLens](https://github.com/TryingtobeingNikhil/CodeLens); the
 implementation here is independent and its constants were checked by a sweep
 (see [Measured](#measured-not-claimed)).
@@ -205,7 +207,9 @@ content_hash = hash(chunk_text)
 ```
 
 `chunk_id` excludes line numbers, so adding an import above a function costs no
-embedding. Re-indexing a file diffs against what is stored:
+embedding. A file whose content hash is current is skipped without parsing; the
+hash is recorded only after its chunks are written, so a crash cannot mark a
+half-written file as done. Re-indexing a changed file diffs against what is stored:
 
 | Case | Action |
 |---|---|
@@ -244,38 +248,42 @@ starts. See [SECURITY.md](SECURITY.md).
 
 Every number here comes from a script in this repository; CI enforces floors.
 
-**Retrieval quality** — `python -m tests.eval.run --corpus demo` (25 labelled
-queries over `demo/sample-repo`, every query in the demo included):
+**Retrieval quality with a real embedding model** (`nomic-embed-text` through
+Ollama, on a GitHub Actions runner), over two sets of labelled queries:
 
-| mode | Recall@1 | Recall@5 | MRR@10 |
-|---|---|---|---|
-| semantic (stand-in) | 0.760 | 0.920 | 0.840 |
-| keyword | 0.840 | 1.000 | 0.913 |
-| **hybrid** | **0.920** | **1.000** | **0.950** |
+| corpus | mode | Recall@1 | Recall@5 | MRR@10 |
+|---|---|---|---|---|
+| demo (25 queries) | semantic | 0.880 | 1.000 | 0.930 |
+| | keyword | 0.840 | 1.000 | 0.913 |
+| | **hybrid** | **0.920** | **1.000** | **0.960** |
+| this repository (44 queries) | semantic | 0.841 | 0.955 | 0.894 |
+| | keyword | 0.773 | 0.977 | 0.863 |
+| | **hybrid** | 0.818 | **0.977** | **0.902** |
 
-On this repository's own code (`--corpus repo`, 44 queries) hybrid reaches
-Recall@5 0.955 but trails keyword-only at Recall@1 (0.682 vs 0.773).
+> **Read these honestly.** The query sets are small and were labelled by this
+> project, so one query is worth 2–4 points. Hybrid has the best MRR on both and
+> is never behind on Recall@5; on this repository semantic-only ranks one more
+> query first. Every push is also checked against floors using a deterministic
+> lexical stand-in, because the per-push CI has no model.
 
-> **Read these honestly.** They use a deterministic *lexical* stand-in
-> embedder (feature hashing), because CI has no model. They measure the keyword
-> index, fusion and exact-name ranking — not a real model's semantic quality,
-> and the stand-in's "semantic" half is a noisy copy of the keyword half, which
-> is why fusion can cost precision on the repo corpus. Run
-> `python -m tests.eval.run --embedder ollama` for real semantic numbers.
+**Real repositories** — `python -m scripts.benchmark_repo`, keyword index, 4-CPU
+GitHub runner:
 
-**Latency** — `python -m scripts.benchmark_search`, 20,000 chunks × 768 dims
-(Linux x86_64, 2 CPUs):
+| repository | files | lines | chunks | first index | nothing changed | peak memory |
+|---|---|---|---|---|---|---|
+| Django 5.1 | 3,498 | 636 k | 37,100 | 37.5 s | 3.8 s | 86 MB |
+| CPython 3.13.0 | 3,868 | 2.2 M | 99,380 | 61.3 s | 4.0 s | 207 MB |
+| TypeScript 5.6.2 | 43,722 | 3.7 M | 182,743 | 280.7 s | 33.3 s | 171 MB |
 
-| | mean |
-|---|---|
-| semantic top-8, sqlite-vec / numpy | 48.9 ms / 57.4 ms |
-| keyword top-40, FTS5 | 23.8 ms |
-| hybrid top-8, end to end | 79.6 ms |
+In each, 200 sampled symbols searched by exact name all came back first.
 
-**Scaling** — hybrid top-8 p95 is 27 ms at 5,000 chunks, 95 ms at 20,000 and
-224 ms at 50,000; at 50,000 sqlite-vec cuts semantic p95 by 48–58% against
-numpy. **Parsing** — `python -m scripts.benchmark_parse`: ~1,580 files/s
-(~159k lines/s) through tree-sitter chunking. **On a 15 W laptop** (Ryzen 5
+**Latency** — hybrid top-8 p95 with 768-dimension vectors, 100 queries, worst of
+four runs on GitHub runners: 37 ms at 5,000 chunks, 112 ms at 20,000, 294 ms at
+50,000. At 50,000 chunks sqlite-vec halves semantic p95 against numpy (47–51%
+lower).
+
+**Parsing** — `python -m scripts.benchmark_parse`: 1,100–1,580 files/s
+(114–159k lines/s) through tree-sitter chunking, depending on the machine. **On a 15 W laptop** (Ryzen 5
 7530U) all 410 Python tests pass on Python 3.10, and hybrid p95 stays under
 85 ms up to 5,000 chunks.
 
@@ -285,7 +293,7 @@ memory 86 MB, peak while indexing 200 files 108 MB, re-index of one edited file
 1.9 ms, hybrid p95 at 20k chunks 193 ms. (The 2-CPU development container
 measured 470 ms / 80 MB / 102 MB / 1.9 ms / 93 ms; the runner is slower.)
 
-Details: [docs/evaluation](https://adityasinghmann.github.io/codelens/evaluation/).
+Details: [docs/evaluation](docs/evaluation.md).
 
 ---
 
@@ -308,11 +316,11 @@ same global storage — not in your repository, and not in the install directory
 ```
 
 or with Docker (`docker compose up` starts the backend and Ollama, both on
-loopback). See [Install](https://adityasinghmann.github.io/codelens/install/).
+loopback). See [Install](docs/install.md).
 
 ### Configuration
 
-All settings, with defaults, are in [Configuration](https://adityasinghmann.github.io/codelens/configuration/).
+All settings, with defaults, are in [Configuration](docs/configuration.md).
 The common ones: `codelens.autoIndex`, `codelens.searchScope`,
 `codelens.searchMode`, `codelens.embedModel`, `codelens.ollamaHost`,
 `codelens.maxFileSizeKB`, `codelens.port`.
@@ -323,7 +331,7 @@ The common ones: `codelens.autoIndex`, `codelens.searchScope`,
 `POST /explain` · `GET /suggest` · `GET /status` · `GET /repositories` ·
 `POST /clear` · `POST /clear_all`. The Pydantic models in `backend/main.py` are
 the source of truth; `extension/src/apiTypes.ts` mirrors them.
-[Reference →](https://adityasinghmann.github.io/codelens/api/)
+[Reference →](docs/api.md)
 
 ## Running the tests
 
@@ -332,6 +340,7 @@ python -m pytest -q          # 400+ runs: every store test against numpy AND sql
 npx jest                     # extension: webview XSS, lifecycle, SSE, paths, multi-root, Doctor
 python -m tests.eval.run     # retrieval quality (add --corpus demo, --embedder ollama)
 python -m scripts.benchmark_search
+python -m scripts.benchmark_repo PATH  # index and search a real checkout
 python -m scripts.benchmark_parse  # tree-sitter parsing throughput
 python -m scripts.perf_budget
 npm run demo                 # regenerate the video, GIFs and screenshots
@@ -348,12 +357,12 @@ demo repository without Ollama and checks three queries.
 
 Current, real, and worth knowing before relying on this:
 
-- **Vector search is exhaustive.** Linear in corpus size: ≈50 ms per semantic
-  query over 20,000 chunks on 2 CPUs. There is no ANN index.
+- **Vector search is exhaustive.** Linear in corpus size: 45–70 ms per
+  semantic query over 20,000 chunks on a GitHub runner. There is no ANN index.
 - **The first semantic index is slow** — one Ollama round-trip per chunk,
   bounded to 4 at a time. Keyword search is available immediately.
-- **Semantic quality is not yet measured with a real model in CI**; the
-  published quality numbers use a lexical stand-in (see above).
+- **The quality evaluation is small**: 69 queries over two codebases, labelled by
+  this project. It catches regressions; it is not an independent benchmark.
 - **Changing `codelens.embedModel` invalidates the vectors.** Semantic queries
   are refused until **Rebuild Index**, rather than returning meaningless scores.
 - **Schema upgrades rebuild the index** (it is a cache): re-index after updating.
@@ -379,7 +388,7 @@ Not implemented. Nothing in this section exists in the code.
 - Watching more than one repository at once
 - Reusing git to bound re-indexing to changed files
 - Cross-file relationships ("callers of this")
-- Published semantic-quality numbers from a real embedding model in CI
+- Evaluation on an independent, larger code-search benchmark
 
 ---
 

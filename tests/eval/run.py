@@ -157,16 +157,21 @@ def latency(samples: List[float]) -> Dict[str, float]:
 async def sweep(repo_id: str, queries=None) -> List[Dict]:
     """Hybrid quality across RRF k and exact-symbol bonus values."""
     rows = []
-    original = (query_module.RRF_K, query_module.EXACT_SYMBOL_BONUS)
+    names = ("RRF_K", "EXACT_SYMBOL_BONUS", "EXACT_SPELLING_BONUS")
+    original = {n: getattr(query_module, n) for n in names}
     try:
         for k in (10, 30, 60, 100):
             for bonus in (0.0, 0.01, 0.05):
                 query_module.RRF_K, query_module.EXACT_SYMBOL_BONUS = k, bonus
+                # Bonus 0 means no exact-name promotion at all; left on, the
+                # spelling bonus would hide what the sweep is measuring.
+                query_module.EXACT_SPELLING_BONUS = original["EXACT_SPELLING_BONUS"] if bonus else 0.0
                 r = (await evaluate(repo_id, modes=("hybrid",), queries=queries))["hybrid"]
                 rows.append({"rrf_k": k, "exact_bonus": bonus,
                              **{m: r[m] for m in ("recall@1", "recall@5", "mrr@10")}})
     finally:
-        query_module.RRF_K, query_module.EXACT_SYMBOL_BONUS = original
+        for n, value in original.items():
+            setattr(query_module, n, value)
     return rows
 
 

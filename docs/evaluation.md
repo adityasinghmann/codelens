@@ -12,13 +12,37 @@ labelled queries in three modes. Two corpora:
   natural-language, 9 exact symbols, 7 partial identifiers, 5 filtered)
 - **demo** — `demo/sample-repo` (25 queries, including every query in the demo video)
 
-!!! warning "Which embedder produced these numbers"
-    The tables below use the **hash** stand-in embedder: deterministic signed
-    feature hashing of identifier sub-words. It is *lexical* — it knows nothing
-    about meaning — and it is what CI can run without a model. It measures the
-    keyword index, fusion and the exact-symbol path. It does **not** measure a
-    real model's semantic quality. Run `python -m tests.eval.run --embedder ollama`
-    with Ollama for that; no number from a real model is published here yet.
+### With a real embedding model
+
+`python -m tests.eval.run --embedder ollama`, model `nomic-embed-text`, run by the
+[Benchmarks workflow](https://github.com/adityasinghmann/codelens/actions/workflows/benchmarks.yml)
+on a GitHub Actions runner (December 2026). Every chunk was embedded.
+
+| corpus | mode | R@1 | R@5 | MRR@10 | p50 | p95 |
+|---|---|---|---|---|---|---|
+| demo (25) | semantic | 0.880 | 1.000 | 0.930 | 39.8 ms | 47.2 ms |
+| demo | keyword | 0.840 | 1.000 | 0.913 | 2.4 ms | 2.9 ms |
+| demo | **hybrid** | **0.920** | **1.000** | **0.960** | 41.1 ms | 50.8 ms |
+| repo (44) | semantic | **0.841** | 0.955 | 0.894 | 44.4 ms | 54.5 ms |
+| repo | keyword | 0.773 | **0.977** | 0.863 | 3.0 ms | 4.5 ms |
+| repo | **hybrid** | 0.818 | **0.977** | **0.902** | 48.5 ms | 58.2 ms |
+
+Latency here includes embedding the query on the runner's CPU, which is most of it.
+
+Hybrid has the best MRR on both corpora. It is not best at everything: on the repo
+corpus semantic-only ranks one more query first. Hybrid's one repo query outside
+the top 5 is "fuse semantic and keyword rankings" (rank 6).
+
+!!! warning "How much these numbers can carry"
+    The sets are small - one query is 2.3 points on repo and 4 on demo - and were
+    written and labelled by this project. They catch regressions and compare modes;
+    they are not an independent benchmark.
+
+### With the offline stand-in
+
+The per-push CI has no model, so it uses the **hash** embedder: deterministic
+signed feature hashing of identifier sub-words. It is *lexical* - it knows nothing
+about meaning - and checks the keyword index, fusion and the exact-symbol path.
 
 **demo corpus** (25 queries, 117 chunks):
 
@@ -28,23 +52,22 @@ labelled queries in three modes. Two corpora:
 | keyword | 0.840 | 1.000 | 0.913 | 0.9 ms | 1.1 ms |
 | **hybrid** | **0.920** | **1.000** | **0.950** | 1.9 ms | 2.2 ms |
 
-**repo corpus** (44 queries, 332 chunks):
+**repo corpus** (44 queries, 341 chunks):
 
-| mode | R@1 | R@5 | MRR@10 | p50 | p95 |
-|---|---|---|---|---|---|
-| semantic (hash) | 0.568 | 0.841 | 0.677 | 2.2 ms | 2.8 ms |
-| keyword | 0.773 | 0.977 | 0.863 | 1.2 ms | 1.8 ms |
-| hybrid | 0.682 | 0.955 | 0.788 | 3.1 ms | 3.9 ms |
+| mode | R@1 | R@5 | MRR@10 |
+|---|---|---|---|
+| semantic (hash) | 0.568 | 0.841 | 0.675 |
+| keyword | 0.773 | 0.977 | 0.863 |
+| hybrid | 0.682 | 0.955 | 0.785 |
 
-On the repo corpus keyword-only beats hybrid at R@1: with a lexical stand-in,
-the "semantic" half is a noisier copy of the keyword half, and fusing them
-costs precision. Whether a real semantic model reverses that is what the
-Ollama run is for.
+Here keyword-only beats hybrid: with a lexical stand-in, the "semantic" half is a
+noisier copy of the keyword half, and fusing them costs precision. The real model
+above reverses that.
 
-**Constants.** A sweep (`--sweep`) over RRF k ∈ {10, 30, 60, 100} and the
-exact-symbol bonus ∈ {0, 0.01, 0.05}: the bonus is worth R@1 0.591 → 0.705 on
-the repo corpus; k changes MRR by at most 0.006 (one query moving one rank), so
-the standard k = 60 stays.
+**Constants.** A sweep (`--sweep`, hash embedder) over RRF k ∈ {10, 30, 60, 100}
+and the exact-symbol bonus ∈ {0, 0.01, 0.05}: promoting exact names is worth R@1
+0.545 → 0.682 on the repo corpus at k = 60; with it on, k changes MRR by at most
+0.004, so the standard k = 60 stays.
 
 **CI floors** (`tests/test_eval_guard.py`): repo hybrid R@5 ≥ 0.90 and MRR ≥
 0.75; every exact-symbol query ranked first; no filtered query loses its answer;
@@ -52,34 +75,42 @@ hybrid within one query of the better half; every demo query found (R@5 ≥ 0.95
 
 ## Latency
 
-`python -m scripts.benchmark_search` — 20,000 chunks × 768 dimensions, 20
-queries after a warm-up (Linux x86_64, 2 CPUs, Python 3.13):
+`python -m scripts.benchmark_search --queries 100`, 768 dimensions, p95, the worst
+of four runs (two on each of two GitHub runners: Linux x86_64, 4 CPUs, Python
+3.13). Runners differ, so the same measurement varied by up to 65% between them:
 
-| operation | mean |
-|---|---|
-| semantic top-8, numpy | 57.4 ms |
-| semantic top-8, sqlite-vec | 48.9 ms |
-| keyword top-40, FTS5 | 23.8 ms |
-| hybrid top-8 end to end | 79.6 ms (sqlite-vec) / 84.4 ms (numpy) |
+| chunks | keyword top-40 (FTS5) | semantic top-8 (numpy) | semantic top-8 (sqlite-vec) | hybrid top-8 (sqlite-vec) |
+|---|---|---|---|---|
+| 5,000 | 13.9 ms | 34.2 ms | 19.9 ms | 36.8 ms |
+| 20,000 | 37.2 ms | 158.2 ms | 69.3 ms | 111.9 ms |
+| 50,000 | 105.0 ms | 357.9 ms | 188.2 ms | 294.1 ms |
 
-sqlite-vec measured 9–15% faster than numpy on the mean across two runs at
-this size, and 19–22% lower on p95 in two later runs; the gap widens as the index grows (below), which is why `auto` prefers it.
-Both are exact.
+Both backends are exact. sqlite-vec is faster at every size - 47-51% lower p95 at
+50,000 chunks, comparing within each run - which is why `auto` prefers it.
 
-### Scaling with index size
+## Real repositories
 
-`python -m scripts.benchmark_search --chunks N`, p95 over 20 queries, the worse
-of two runs kept (Linux x86_64, 2 CPUs, Python 3.13):
+`python -m scripts.benchmark_repo PATH` runs the backend's indexing steps over a
+real checkout, keyword-only (embedding cost belongs to the model and its machine).
+Pinned tags, one run each, Linux x86_64, 4 CPUs, Python 3.13:
 
-| chunks | keyword top-40 (FTS5) | semantic top-8 (sqlite-vec) | hybrid top-8 (sqlite-vec) |
-|---|---|---|---|
-| 5,000 | 7.5 ms | 14.0 ms | 27.3 ms |
-| 20,000 | 27.5 ms | 60.8 ms | 95.1 ms |
-| 50,000 | 82.0 ms | 145.6 ms | 224.4 ms |
+| repository | files | lines | chunks | first index | unchanged pass | peak memory | index on disk | exact-name search p95 |
+|---|---|---|---|---|---|---|---|---|
+| Django 5.1 | 3,498 | 636,019 | 37,100 | 37.5 s | 3.8 s | 85.7 MB | 70.0 MB | 52.7 ms |
+| CPython 3.13.0 | 3,868 | 2,207,942 | 99,380 | 61.3 s | 4.0 s | 206.7 MB | 194.6 MB | 122.8 ms |
+| TypeScript 5.6.2 | 43,722 | 3,744,664 | 182,743 | 280.7 s | 33.3 s | 171.0 MB | 341.1 MB | 180.1 ms |
 
-At 50,000 chunks sqlite-vec roughly halves semantic latency against numpy:
-p95 143 ms vs 274 ms and 146 ms vs 349 ms in the two runs (48–58% lower). Hybrid
-top-8 stays at 224 ms p95 at that size, against 314–364 ms with numpy.
+An earlier run indexed Django in 17.9 s: runner speed matters more than any digit here.
+
+Two changes came out of this benchmark. The unchanged pass over CPython took 24.0 s
+when every file was parsed again; skipping files whose hash is current brought it to
+4.0 s. And only 97.5% of 200 CPython symbols came back first when searched by exact
+name, because the lookup folds case and underscores; ranking the typed spelling first made
+it 100% on all three.
+
+## Test coverage
+
+Backend: 442 tests, 89% (statements and branches, `pytest --cov=backend --cov-branch`).
 
 ## Parsing throughput
 
@@ -89,6 +120,7 @@ tree-sitter parse and symbol chunking, no embedding - over this repository's
 
 | machine | files/s | lines/s | chunks/s |
 |---|---|---|---|
+| GitHub runner, 4 CPUs, Python 3.13 (159 files, 959 chunks) | 1,099 | 113,796 | 6,630 |
 | Linux x86_64, 2 CPUs, Python 3.13 | 1,578 | 158,534 | 9,279 |
 | 15 W laptop (Ryzen 5 7530U), Python 3.10 | 782 | 78,512 | 4,595 |
 

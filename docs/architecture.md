@@ -38,7 +38,11 @@ content_hash = hash(chunk_text)
 ```
 
 `chunk_id` contains no line numbers, so adding an import above a function does
-not change its identity. Re-indexing a file diffs by `chunk_id`: unchanged text
+not change its identity. A file whose content hash is current is skipped without
+parsing; the hash is stored only after its chunks are, so an interrupted write is
+never mistaken for a finished one, and it includes the version, so each release
+parses every file once. Files the walk no longer yields are removed at the end of a
+completed pass. Re-indexing a changed file diffs by `chunk_id`: unchanged text
 keeps its vector (only line numbers move); changed text is re-embedded; new
 chunks are added; vanished ones deleted. A chunk stored without a vector (no
 Ollama) is embedded on the first pass that can.
@@ -67,7 +71,8 @@ There is no approximate index. Filters are applied in SQL before any scoring.
 4. **Reciprocal-rank fusion**, k = 60: score = Σ 1/(60 + rank). RRF uses only
    ranks because cosine and BM25 live on unrelated scales.
 5. An exact symbol-name match gets +0.05 (more than first place in both lists,
-   2/61 ≈ 0.033); a partial match +0.01 for one- or two-word queries.
+   2/61 ≈ 0.033), plus +0.035 if it is spelled exactly as typed, because the
+   lookup folds case and underscores; a partial match +0.01 for one- or two-word queries.
 6. Overlapping windows are collapsed.
 
 Each result carries `score` (cosine, or null), `rank_score` (fused) and `match`.
