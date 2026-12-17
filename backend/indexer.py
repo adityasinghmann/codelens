@@ -13,7 +13,7 @@ import asyncio
 import logging
 import threading
 import weakref
-from typing import List, Generator, Dict, Any, NamedTuple, Optional
+from typing import List, Generator, Dict, Any, Iterable, NamedTuple, Optional
 
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
@@ -24,6 +24,7 @@ from backend.db_client import (
     assign_chunk_ids,
     normalize_rel_path,
 )
+from backend import __version__
 from backend.config import Settings
 from backend.tree_sitter_parser import LANGUAGES, extract_chunks, chunk_text_file
 from backend.vector_store import VectorStore
@@ -45,11 +46,27 @@ def md5_hash(text: str) -> str:
     return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
+def file_hash(content: str) -> str:
+    """
+    Hash that says whether a file must be parsed again.
+
+    The version is part of it: a release may chunk the same text differently,
+    so each release re-parses every file once. Chunks whose text did not change
+    keep their vectors, so that costs parsing, not embedding.
+    """
+    return md5_hash(f"{__version__}\0{content}")
+
+
+def read_source(file_path: str) -> str:
+    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
 class ParsedFile(NamedTuple):
     """One file's parse result, ready to be diffed against the store."""
     rel_path: str
     language: str
-    #  Hash of the whole file - cheap "did anything change at all?" check.
+    #  file_hash() of the whole file - cheap "did anything change at all?" check.
     content_hash: str
     chunks: List[Dict[str, Any]]
 
@@ -65,8 +82,7 @@ def chunk_file(file_path: str, repo_root: str, repo_id: str) -> ParsedFile:
     Identity itself is chunk["chunk_id"], which is independent of both.
     """
     try:
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
+        content = read_source(file_path)
     except Exception as e:
         logger.warning(f"Could not read {file_path}: {e}")
         return ParsedFile(normalize_rel_path(os.path.relpath(file_path, repo_root)), "", "", [])
@@ -75,7 +91,7 @@ def chunk_file(file_path: str, repo_root: str, repo_id: str) -> ParsedFile:
     ext = os.path.splitext(file_path)[1].lower()
 
     if not content.strip():
-        return ParsedFile(rel_path, "", md5_hash(content), [])
+        return ParsedFile(rel_path, "", file_hash(content), [])
 
     if ext in LANGUAGES:
         raw_chunks = extract_chunks(rel_path, content)
@@ -89,7 +105,7 @@ def chunk_file(file_path: str, repo_root: str, repo_id: str) -> ParsedFile:
     assign_chunk_ids(repo_id, rel_path, raw_chunks)
 
     language = raw_chunks[0].get("language", "") if raw_chunks else ""
-    return ParsedFile(rel_path, language, md5_hash(content), raw_chunks)
+    return ParsedFile(rel_path, language, file_hash(content), raw_chunks)
 
 
 class Indexer:
@@ -140,6 +156,44 @@ class Indexer:
         if skipped:
             logger.info("Skipped while walking %s: %s", self.repo_path, skipped)
         yield from files
+
+    def unchanged_chunks(self, file_path: str) -> Optional[int]:
+        """
+        How many chunks are stored for a file that needs no work, else None.
+
+        A file needs no work when its content hash matches the stored one and,
+        if embedding is available, every chunk has its vector. index_file()
+        records the hash only after the chunks are written, so a match means
+        the stored chunks are complete even if an earlier run was killed.
+        """
+        rel = normalize_rel_path(os.path.relpath(file_path, self.repo_path))
+        record = self.db.get_file(self.repo_id, rel)
+        if record is None or not record["content_hash"]:
+            return None
+        try:
+            if file_hash(read_source(file_path)) != record["content_hash"]:
+                return None
+        except OSError:
+            return None
+        chunks = self.db.get_chunks_for_file(record["file_id"])
+        if self.embedding_enabled and not all(c.get("has_embedding", True) for c in chunks.values()):
+            return None
+        return len(chunks)
+
+    def prune_missing(self, walked: Iterable[str]) -> int:
+        """
+        Drop stored files that a completed walk did not yield.
+
+        The watcher handles deletions it sees. A file deleted, renamed or newly
+        ignored while nothing was watching would otherwise stay searchable.
+        """
+        present = {normalize_rel_path(os.path.relpath(p, self.repo_path)) for p in walked}
+        gone = [f["path"] for f in self.db.list_files(self.repo_id) if f["path"] not in present]
+        for rel in gone:
+            self.db.delete_file(self.repo_id, rel)
+        if gone:
+            logger.info("Removed %d file(s) no longer in repo %s", len(gone), self.repo_id[:8])
+        return len(gone)
 
     async def _embed_text(self, text: str) -> Optional[List[float]]:
         """
@@ -253,9 +307,10 @@ class Indexer:
           deleted  chunks removed because their symbol disappeared
           failed   chunks left without a vector after this pass
         """
-        file_id = self.db.upsert_file(
-            self.repo_id, parsed.rel_path, parsed.content_hash, parsed.language
-        )
+        # The file is marked "not current" (empty hash) until its chunks are
+        # written. unchanged_chunks() trusts the hash, so recording it first
+        # would make a crash in between skip this file forever.
+        file_id = self.db.upsert_file(self.repo_id, parsed.rel_path, "", parsed.language)
 
         stored_chunks = self.db.get_chunks_for_file(file_id)
         current = {c["chunk_id"]: c for c in parsed.chunks}
@@ -311,6 +366,8 @@ class Indexer:
         filled = [(c["chunk_id"], v) for c, v in zip(backfill, backfill_vectors) if v is not None]
         if filled:
             self.db.set_embeddings(filled)
+
+        self.db.upsert_file(self.repo_id, parsed.rel_path, parsed.content_hash, parsed.language)
 
         failed = sum(1 for v in vectors if v is None)
         stored = len(changed) + len(filled)

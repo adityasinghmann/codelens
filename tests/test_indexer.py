@@ -5,7 +5,7 @@ import os
 import pytest
 
 from backend.db_client import file_id_for
-from backend.indexer import Indexer, chunk_file, md5_hash
+from backend.indexer import Indexer, chunk_file, file_hash
 
 IDENTICAL = "def helper(x):\n    return x * 2\n"
 
@@ -129,7 +129,7 @@ async def test_file_metadata_is_updated(store, make_repo, index_repo):
     await index_repo(indexer, repo)
 
     record = store.get_file(indexer.repo_id, "m.py")
-    assert record["content_hash"] == md5_hash(V1)
+    assert record["content_hash"] == file_hash(V1)
     assert record["indexed_at"]
     assert record["language"] == "python"
 
@@ -291,3 +291,85 @@ async def test_unreadable_file_yields_no_chunks_without_raising(store, make_repo
     indexer = Indexer(repo)
     parsed = chunk_file(os.path.join(repo, "does_not_exist.py"), repo, indexer.repo_id)
     assert parsed.chunks == []
+
+
+# --- skipping files that need no work ---------------------------------------
+
+async def test_an_unchanged_file_is_recognised_without_parsing(store, make_repo, index_repo):
+    repo = make_repo({"m.py": V1, "empty.py": ""})
+    path = os.path.join(repo, "m.py")
+    indexer = Indexer(repo)
+    assert indexer.unchanged_chunks(path) is None, "never indexed"
+
+    await index_repo(indexer, repo)
+    assert indexer.unchanged_chunks(path) == 3
+    assert indexer.unchanged_chunks(os.path.join(repo, "empty.py")) == 0
+
+    write(repo, "m.py", V2)
+    assert indexer.unchanged_chunks(path) is None, "edited"
+
+
+async def test_a_file_missing_vectors_is_not_skipped_once_embedding_works(
+    store, make_repo, index_repo
+):
+    repo = make_repo({"m.py": V1})
+    path = os.path.join(repo, "m.py")
+    indexer = Indexer(repo)
+    indexer.embedding_enabled = False
+    await index_repo(indexer, repo)
+    assert indexer.unchanged_chunks(path) == 3, "nothing to do while offline"
+
+    indexer.embedding_enabled = True
+    assert indexer.unchanged_chunks(path) is None, "the vectors must be filled in"
+    await index_repo(indexer, repo)
+    assert indexer.unchanged_chunks(path) == 3
+
+
+async def test_a_crash_before_the_chunks_are_written_does_not_mark_the_file_done(
+    store, make_repo, index_repo, monkeypatch
+):
+    """Recording the hash first would make every later run skip the file."""
+    repo = make_repo({"m.py": V1})
+    path = os.path.join(repo, "m.py")
+    indexer = Indexer(repo)
+    await index_repo(indexer, repo)
+    write(repo, "m.py", V2)
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("killed")
+    with monkeypatch.context() as m:
+        m.setattr(store, "upsert_chunks", crash)
+        with pytest.raises(RuntimeError):
+            await indexer.index_file(chunk_file(path, repo, indexer.repo_id))
+
+    assert indexer.unchanged_chunks(path) is None
+    # Not even if the file goes back to the content that was indexed before:
+    # the interrupted pass already deleted C.
+    write(repo, "m.py", V1)
+    assert indexer.unchanged_chunks(path) is None
+    await index_repo(indexer, repo)
+    assert symbols(store, indexer.repo_id) == ["A", "B", "C"]
+
+
+async def test_a_new_release_parses_every_file_again(store, make_repo, index_repo, monkeypatch):
+    repo = make_repo({"m.py": V1})
+    indexer = Indexer(repo)
+    await index_repo(indexer, repo)
+    monkeypatch.setattr("backend.indexer.__version__", "999.0.0")
+    assert indexer.unchanged_chunks(os.path.join(repo, "m.py")) is None
+
+
+async def test_prune_removes_only_files_the_walk_no_longer_yields(store, make_repo, index_repo):
+    repo = make_repo({"keep.py": "def keep():\n    return 1\n",
+                      "pkg/gone.py": "def gone():\n    return 2\n"})
+    other = make_repo({"gone.py": "def elsewhere():\n    return 3\n"})
+    indexer, other_indexer = Indexer(repo), Indexer(other)
+    await index_repo(indexer, repo)
+    await index_repo(other_indexer, other)
+
+    assert indexer.prune_missing(indexer.walk_repo()) == 0
+    os.remove(os.path.join(repo, "pkg", "gone.py"))
+    assert indexer.prune_missing(indexer.walk_repo()) == 1
+
+    assert symbols(store, indexer.repo_id) == ["keep"]
+    assert symbols(store, other_indexer.repo_id) == ["elsewhere"]

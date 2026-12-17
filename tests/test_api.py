@@ -156,6 +156,23 @@ def test_reindexing_unchanged_reports_everything_skipped(client, make_repo):
     assert done["skipped"] == 2
 
 
+def test_a_file_deleted_while_nothing_watched_leaves_the_index(client, make_repo):
+    """Deleted with the editor closed, it used to stay searchable forever."""
+    import os
+    from backend import main as main_module
+
+    repo = make_repo({"keep.py": SAMPLE, "old.py": "def abandoned_helper():\n    return 1\n"})
+    client.post("/index", json={"repo_path": repo})
+    if main_module.global_indexer is not None:
+        main_module.global_indexer.stop_watchdog()
+    os.remove(os.path.join(repo, "old.py"))
+    client.post("/index", json={"repo_path": repo})
+
+    found = client.post("/query", json={"query": "abandoned_helper", "repo_path": repo,
+                                        "mode": "keyword"}).json()["results"]
+    assert [r for r in found if r["file_path"] == "old.py"] == []
+
+
 def test_force_reindex_rebuilds_everything(client, make_repo):
     repo = make_repo({"m.py": SAMPLE})
     client.post("/index", json={"repo_path": repo})

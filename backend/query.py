@@ -48,6 +48,12 @@ RRF_K = 60
 #: being ranked first in BOTH lists, 2 / (RRF_K + 1) ~= 0.0328.
 EXACT_SYMBOL_BONUS = 0.05
 
+#: Added on top when the name is also spelled exactly as typed. The exact-name
+#: lookup folds case and underscores, so `_read` also matches `read` and
+#: `handle` also matches `Handle`; the one that was typed must come first even
+#: if the other is ranked first in both lists.
+EXACT_SPELLING_BONUS = 0.035
+
 #: Added when a word of a short, name-like query equals the chunk's symbol
 #: name. Smaller than one RRF step at the top of a list, so it breaks ties
 #: rather than overriding relevance.
@@ -323,6 +329,9 @@ async def hybrid_search(
         name = symbol_key(row.get("symbol_name") or "")
         if key and ((full == key or full.endswith("." + key)) if "." in key else name == key):
             fused[cid] += EXACT_SYMBOL_BONUS
+            spelled = (row.get("qualified_name") or "") if "." in key else (row.get("symbol_name") or "")
+            if spelled == text or ("." in key and spelled.endswith("." + text)):
+                fused[cid] += EXACT_SPELLING_BONUS
         elif name and name in words:
             fused[cid] += PARTIAL_SYMBOL_BONUS
 

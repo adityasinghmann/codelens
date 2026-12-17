@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -40,7 +40,9 @@ jobs:
       - name: Start Ollama and pull the embedding model
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
-          curl -fs --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:11434/api/version
+          nohup ollama serve > ollama.log 2>&1 &
+          for _ in $(seq 60); do ollama list > /dev/null 2>&1 && break; sleep 1; done
+          ollama --version
           ollama pull nomic-embed-text
       - name: Evaluate (demo corpus)
         run: python -m tests.eval.run --embedder ollama --corpus demo --misses | python -m scripts.ci_report "Retrieval, demo corpus"
@@ -57,7 +59,7 @@ jobs:
         chunks: [5000, 20000, 50000]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -89,7 +91,7 @@ jobs:
           ref: ${{ matrix.ref }}
           path: target
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -105,7 +107,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -120,6 +122,6 @@ jobs:
       - name: Backend
         run: python -m pytest -q --cov=backend --cov-branch --cov-report=term | tail -25 | python -m scripts.ci_report "Backend tests and coverage"
       - name: Extension
-        run: npx jest --ci --coverage --collectCoverageFrom='extension/src/**/*.ts' 2>&1 | tail -40 | python -m scripts.ci_report "Extension tests and coverage"
+        run: npx jest --ci --coverage --collectCoverageFrom='extension/src/**/*.ts' 2>&1 | grep -E '^(PASS|FAIL|Tests:|Test Suites:)|●|error|TS[0-9]+|Failed|[|]' | python -m scripts.ci_report "Extension tests and coverage"
       - name: Parsing
         run: python -m scripts.benchmark_parse | python -m scripts.ci_report "Parsing throughput"

@@ -3,8 +3,10 @@ Filesystem watcher: create, modify, delete, move, and debouncing.
 
 These drive the real watchdog Observer against real files, because the bugs
 being guarded against were in which events the handler implemented at all.
-Each test waits for the debounce window and then flushes, so no test depends
-on a race resolving in its favour.
+How long an event takes to arrive is up to the OS: a loaded Windows runner has
+taken longer than any fixed pause. So a test that expects a change waits until
+it happens (eventually), and only a test that expects NOTHING to happen waits a
+fixed time (settle).
 """
 
 import os
@@ -45,6 +47,17 @@ def settle(indexer, seconds: float = SETTLE):
     time.sleep(0.3)
 
 
+def eventually(indexer, condition, timeout: float = 30.0) -> bool:
+    """Wait until condition() holds, running debounced work as it arrives."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.1)
+        indexer.worker.flush()
+    return condition()
+
+
 def files_in(store, repo_id):
     return sorted(f["path"] for f in store.list_files(repo_id))
 
@@ -63,57 +76,55 @@ def write(repo, rel, body):
 def test_created_file_is_indexed(store, watched):
     repo, indexer = watched
     write(repo, "created.py", "def brand_new():\n    return 42\n")
-    settle(indexer)
 
+    assert eventually(indexer, lambda: "brand_new" in symbols_in(store, indexer.repo_id))
     assert "created.py" in files_in(store, indexer.repo_id)
-    assert "brand_new" in symbols_in(store, indexer.repo_id)
 
 
 def test_modified_file_picks_up_new_symbols(store, watched):
     repo, indexer = watched
     write(repo, "seed.py", "def seed():\n    return 1\n\n\ndef added_later():\n    return 2\n")
-    settle(indexer)
 
-    assert "added_later" in symbols_in(store, indexer.repo_id)
+    assert eventually(indexer, lambda: "added_later" in symbols_in(store, indexer.repo_id))
 
 
 def test_deleted_file_loses_its_row_and_chunks(store, watched):
     repo, indexer = watched
     write(repo, "temp.py", "def temporary():\n    return 1\n")
-    settle(indexer)
-    assert "temporary" in symbols_in(store, indexer.repo_id)
+    assert eventually(indexer, lambda: "temporary" in symbols_in(store, indexer.repo_id))
 
     os.remove(os.path.join(repo, "temp.py"))
-    settle(indexer)
 
-    assert "temp.py" not in files_in(store, indexer.repo_id)
+    assert eventually(indexer, lambda: "temp.py" not in files_in(store, indexer.repo_id))
     assert "temporary" not in symbols_in(store, indexer.repo_id)
 
 
 def test_moved_file_leaves_the_old_path_and_appears_at_the_new_one(store, watched):
     repo, indexer = watched
     write(repo, "before.py", "def moves_around():\n    return 7\n")
-    settle(indexer)
-    assert "before.py" in files_in(store, indexer.repo_id)
+    assert eventually(indexer, lambda: "moves_around" in symbols_in(store, indexer.repo_id))
 
     os.rename(os.path.join(repo, "before.py"), os.path.join(repo, "after.py"))
-    settle(indexer)
 
-    present = files_in(store, indexer.repo_id)
-    assert "before.py" not in present
-    assert "after.py" in present
-    assert "moves_around" in symbols_in(store, indexer.repo_id)
+    assert eventually(indexer, lambda: files_in(store, indexer.repo_id) == ["after.py", "seed.py"])
+    assert eventually(indexer, lambda: "moves_around" in symbols_in(store, indexer.repo_id))
 
 
 def test_debouncing_coalesces_a_burst_of_saves(store, watched, embed_calls):
     """One editor save emits several events; they must cause one index pass."""
     repo, indexer = watched
     embed_calls.clear()
+    # Longer than a slow runner can stall between two writes; the window
+    # itself is not what is being tested.
+    indexer.worker.debounce = 3.0
 
     for i in range(8):
         write(repo, "burst.py", f"def burst():\n    return {i}\n")
         time.sleep(0.02)
 
+    deadline = time.monotonic() + 30
+    while not embed_calls and time.monotonic() < deadline:
+        time.sleep(0.1)
     settle(indexer)
 
     assert len(embed_calls) == 1, f"expected 1 coalesced embed, got {len(embed_calls)}"

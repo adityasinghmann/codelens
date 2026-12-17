@@ -382,7 +382,7 @@
     "typescript": "^5.3.3"
   },
   "dependencies": {
-    "axios": "^1.6.8"
+    "axios": "^1.22.0"
   },
   "license": "MIT",
   "icon": "media/icon.png",

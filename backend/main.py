@@ -425,13 +425,18 @@ def indexer_worker(repo_path: str, repo_id: str, force: bool,
             rel = os.path.relpath(file_path, repo_path)
             parsed = None
             try:
-                parsed = chunk_file(file_path, repo_path, indexer.repo_id)
-                rel = parsed.rel_path
-                processed_chunks += len(parsed.chunks)
-                counts = local_loop.run_until_complete(indexer.index_file(parsed))
-                stored += counts["stored"]
-                skipped += counts["skipped"]
-                failed += counts["failed"]
+                unchanged = indexer.unchanged_chunks(file_path)
+                if unchanged is not None:
+                    processed_chunks += unchanged
+                    skipped += unchanged
+                else:
+                    parsed = chunk_file(file_path, repo_path, indexer.repo_id)
+                    rel = parsed.rel_path
+                    processed_chunks += len(parsed.chunks)
+                    counts = local_loop.run_until_complete(indexer.index_file(parsed))
+                    stored += counts["stored"]
+                    skipped += counts["skipped"]
+                    failed += counts["failed"]
             except Exception as err:
                 # A file that could not be parsed or stored at all counts as a
                 # failure of every chunk it would have produced.
@@ -461,6 +466,7 @@ def indexer_worker(repo_path: str, repo_id: str, force: bool,
                   "total_files": total_files, "duration_ms": duration})
             return
 
+        indexer.prune_missing(files)
         db.set_index_metadata(indexer.repo_id, status="ready")
         db.touch_repository(indexer.repo_id)
 

@@ -11,7 +11,7 @@ import pytest
 from backend import query as query_module
 from backend.db_client import assign_chunk_ids
 from backend.indexer import Indexer
-from backend.query import (EXACT_SYMBOL_BONUS, RRF_K, SearchPlan, collapse, hybrid_search,
+from backend.query import (EXACT_SPELLING_BONUS, EXACT_SYMBOL_BONUS, RRF_K, SearchPlan, collapse, hybrid_search,
                            run_query)
 from backend.text import (fts_match_expression, index_terms, query_tokens, split_identifier,
                           symbol_key)
@@ -180,8 +180,24 @@ async def test_exact_symbol_match_is_promoted_to_the_top(indexed, monkeypatch):
     assert data["mode"] == "hybrid"
 
 
+@pytest.mark.parametrize("query", ["_flush", "flush", "Flush", "__flush__"])
+@pytest.mark.parametrize("mode", ["keyword", "hybrid"])
+async def test_the_spelling_that_was_typed_comes_first(indexed, monkeypatch, query, mode):
+    """All four fold to the same key; `_flush` used to return `flush` first."""
+    indexer = await indexed({"buf.py": (
+        "def flush(x):\n    return x\n\n\n"
+        "def _flush(x):\n    return flush(x) or flush(x)\n\n\n"
+        "class Flush:\n    size = 1\n\n\n"
+        "def __flush__(x):\n    return _flush(flush(x))\n")})
+    stub_query_vector(monkeypatch, "an unrelated vector")
+    data = await run_query(query, repo_id=indexer.repo_id, mode=mode)
+    assert names(data)[0] == query
+    assert set(names(data)) >= {"flush", "_flush", "Flush", "__flush__"}, "the others stay findable"
+
+
 def test_exact_bonus_beats_first_place_in_both_lists():
     assert EXACT_SYMBOL_BONUS > 2.0 / (RRF_K + 1)
+    assert EXACT_SPELLING_BONUS > 2 / (RRF_K + 1)
 
 
 async def test_every_result_carries_cosine_and_rank_and_match(indexed, monkeypatch):

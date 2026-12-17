@@ -61,18 +61,24 @@ class PeakRss:
 async def index_all(indexer: Indexer) -> dict:
     """One pass over the tree, the way backend.main.indexer_worker does it."""
     totals = {"files": 0, "chunks": 0, "stored": 0}
-    for path in indexer.walk_repo():
+    walked = list(indexer.walk_repo())
+    for path in walked:
+        totals["files"] += 1
+        unchanged = indexer.unchanged_chunks(path)
+        if unchanged is not None:
+            totals["chunks"] += unchanged
+            continue
         parsed = chunk_file(path, indexer.repo_path, indexer.repo_id)
         counts = await indexer.index_file(parsed)
-        totals["files"] += 1
         totals["chunks"] += len(parsed.chunks)
         totals["stored"] += counts["stored"]
+    indexer.prune_missing(walked)
     return totals
 
 
 def sample_symbols(store, repo_id: str, n: int) -> list:
     """Distinct function/class/method names of 6+ characters, seeded."""
-    with store._conn() as conn:
+    with store._read() as conn:
         names = sorted({r[0] for r in conn.execute(
             "SELECT DISTINCT symbol_name FROM chunks WHERE repo_id = ? "
             "AND symbol_type IN ('function', 'method', 'class')", (repo_id,)) if r[0]})
@@ -82,15 +88,17 @@ def sample_symbols(store, repo_id: str, n: int) -> list:
 
 async def search_all(repo_id: str, names: list) -> tuple:
     if not names:
-        return [], 0
+        return [], []
     await run_query(names[0], repo_id=repo_id, top_k=8, mode="keyword")  # warm-up
-    samples, first = [], 0
+    samples, misses = [], []
     for name in names:
         t0 = time.perf_counter()
         data = await run_query(name, repo_id=repo_id, top_k=8, mode="keyword")
         samples.append((time.perf_counter() - t0) * 1000)
-        first += bool(data["results"]) and data["results"][0]["symbol_name"] == name
-    return samples, first
+        top = data["results"][0]["symbol_name"] if data["results"] else None
+        if top != name:
+            misses.append(f"{name} -> {top}")
+    return samples, misses
 
 
 def count_lines(indexer: Indexer) -> int:
@@ -127,7 +135,7 @@ def main(argv=None) -> dict:
             again_s = time.perf_counter() - t0
             disk = sum(os.path.getsize(os.path.join(tmp, f)) for f in os.listdir(tmp))
             names = sample_symbols(store, indexer.repo_id, args.queries)
-            samples, top = asyncio.run(search_all(indexer.repo_id, names))
+            samples, misses = asyncio.run(search_all(indexer.repo_id, names))
             report = {
                 "repository": os.path.basename(root),
                 "machine": f"{platform.system()} {platform.machine()}, "
@@ -140,7 +148,8 @@ def main(argv=None) -> dict:
                 "peak_rss_mb": round(rss.mb, 1),
                 "index_mb": round(disk / 1048576, 1),
                 "symbol_queries": len(names),
-                "exact_name_first": round(top / len(names), 3) if names else None,
+                "exact_name_first": round(1 - len(misses) / len(names), 3) if names else None,
+                "misses": misses,
                 "keyword_search": summarise(samples) if samples else None,
             }
         finally:
@@ -157,6 +166,8 @@ def main(argv=None) -> dict:
               f"peak RSS {report['peak_rss_mb']} MB · index {report['index_mb']} MB")
         print(f"{report['symbol_queries']} exact-name queries: first result correct "
               f"{report['exact_name_first']}, p50 {s.get('p50_ms')} ms, p95 {s.get('p95_ms')} ms")
+        for miss in report["misses"]:
+            print(f"  not first: {miss}")
     return report
 
 
